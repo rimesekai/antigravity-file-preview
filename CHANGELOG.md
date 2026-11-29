@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## v0.5.3 (2026-11-29)
+
+### 修复与优化 / Fixes & Improvements
+- **修复 Word（`.docx`）跨页大表格单行超高时首页出现整片留白及后续页溢出的问题**：
+  - **支持表格行内块级切分（`src/utils/docxPaginator.ts`）**：当非 `<w:cantSplit/>`、非跨行合并（`rowSpan`）的表格行高度超出页面剩余空间或整页高度时（如外层排版容器表格把整篇内容包裹在 1~2 行 `<tr>` 中的文档），`splitTable` 自动按单元格内部块级元素（`<p>`、`keepNext` 图注/表题粘连组与嵌套 `<table>`）进行跨页切分，并清理拆分页行上由 `<w:trHeight>` 转换而来的固定 `height`/`minHeight` 样式，避免首页仅显示标题后大片留白；
+  - **采集 `<w:cantSplit/>` 行级保护标记**：`collectDocxPaginationMeta` 同步从文档 XML 采集 `<w:cantSplit/>` 属性并标记 `fp-docx-tr-cant-split`，常规短/中表格行与 `cantSplit` 行仍保持整行不拆；
+  - **测试覆盖与实测验证**：在 `tests/server.test.mjs` 新增 `<w:cantSplit/>` 采集及跨页大表格行内块级切分单元测试，全量测试全部通过。
+
 ## v0.5.2 (2026-11-26)
 
 ### 修复与优化 / Fixes & Improvements

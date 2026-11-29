@@ -3,6 +3,7 @@ import { DOCX_SECTION_END_CLASS_PREFIX } from './docxPageFields';
 export const DOCX_KEEP_NEXT_CLASS = 'fp-docx-keep-next';
 export const DOCX_KEEP_LINES_CLASS = 'fp-docx-keep-lines';
 export const DOCX_TBL_HEADER_CLASS = 'fp-docx-tbl-header';
+export const DOCX_TR_CANT_SPLIT_CLASS = 'fp-docx-tr-cant-split';
 export const DOCX_CONTINUED_PARA_CLASS = 'fp-docx-continued-para';
 
 const DEFAULT_PT_TO_PX = 96 / 72;
@@ -11,6 +12,9 @@ const SECTION_OVERFLOW_TOLERANCE_PX = 6;
 const RENDERED_BREAK_OVERFLOW_RATIO = 1.28;
 const FIT_TOLERANCE_PX = 1;
 const MIN_SPLIT_HEIGHT_PX = 36;
+const INTRA_ROW_MIN_TALL_ROW_PX = 180;
+const INTRA_ROW_TALL_PAGE_RATIO = 0.35;
+const MAX_TABLE_SPLIT_DEPTH = 4;
 const MAX_KEEP_NEXT_GROUP_SIZE = 3;
 const MEDIA_READY_TIMEOUT_MS = 1500;
 const INDIVISIBLE_SELECTOR = 'img, svg, canvas, table, video, audio, iframe, object, embed';
@@ -63,6 +67,7 @@ export interface DocxPaginationMeasurer {
     availableHeightPx: number,
     section: HTMLElement,
     isPageEmpty: boolean,
+    maxArticleHeightPx?: number,
   ): { head: HTMLElement; tail: HTMLElement } | null;
 }
 
@@ -121,10 +126,47 @@ function resolveStyleKeepFlags(
   return { keepNext, keepLines };
 }
 
+function collectXmlTrCantSplitFlags(doc: any): boolean[] {
+  const rootEl = doc?.documentPart?._xmlDocument?.firstElementChild;
+  if (!rootEl || !rootEl.children) return [];
+
+  let xmlBody: any = null;
+  for (const child of Array.from(rootEl.children as ArrayLike<any>)) {
+    if (getLocalXmlName(child) === 'body') {
+      xmlBody = child;
+      break;
+    }
+  }
+  if (!xmlBody) return [];
+
+  const flags: boolean[] = [];
+  const walkXml = (el: any): void => {
+    if (!el || !el.children) return;
+    if (getLocalXmlName(el) === 'tr') {
+      let cantSplit = false;
+      for (const ch of Array.from(el.children as ArrayLike<any>)) {
+        if (getLocalXmlName(ch) !== 'trPr' || !ch.children) continue;
+        for (const prop of Array.from(ch.children as ArrayLike<any>)) {
+          if (getLocalXmlName(prop) !== 'cantSplit') continue;
+          const val = getXmlAttr(prop, ['w:val', 'val']);
+          const lowered = val?.trim().toLowerCase();
+          cantSplit = lowered !== '0' && lowered !== 'false' && lowered !== 'off';
+        }
+      }
+      flags.push(cantSplit);
+    }
+    for (const ch of Array.from(el.children as ArrayLike<any>)) {
+      walkXml(ch);
+    }
+  };
+  walkXml(xmlBody);
+  return flags;
+}
+
 /**
  * 在 docx-preview parseAsync 之后、preprocessDocxPageFields 之前采集分页所需的文档元数据：
  * 1. 检测文档正文是否包含 Word 预渲染分页符 (<w:lastRenderedPageBreak/>)；
- * 2. 将段落 keepNext / keepLines（含样式继承链）与表格行 tblHeader 转为 DOM 标记类名；
+ * 2. 将段落 keepNext / keepLines（含样式继承链）与表格行 tblHeader / cantSplit 转为 DOM 标记类名；
  * 3. 按分节顺序采集每个分节的 sectProps 及奇偶页配置。
  */
 export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
@@ -149,6 +191,7 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
     }
   }
 
+  const rowNodes: Array<Record<string, any>> = [];
   const visited = new WeakSet<object>();
   const walkBody = (node: unknown): void => {
     if (!node || typeof node !== 'object' || visited.has(node)) return;
@@ -172,8 +215,11 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
       if (keepLines) {
         appendClassName(rec, DOCX_KEEP_LINES_CLASS);
       }
-    } else if (rec.type === 'row' && rec.isHeader === true) {
-      appendClassName(rec, DOCX_TBL_HEADER_CLASS);
+    } else if (rec.type === 'row') {
+      rowNodes.push(rec);
+      if (rec.isHeader === true) {
+        appendClassName(rec, DOCX_TBL_HEADER_CLASS);
+      }
     }
 
     if (Array.isArray(rec.children)) {
@@ -184,6 +230,14 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
   const body = doc.documentPart?.body;
   if (body) {
     walkBody(body);
+    const cantSplitFlags = collectXmlTrCantSplitFlags(doc);
+    if (cantSplitFlags.length === rowNodes.length) {
+      for (let i = 0; i < rowNodes.length; i += 1) {
+        if (cantSplitFlags[i]) {
+          appendClassName(rowNodes[i], DOCX_TR_CANT_SPLIT_CLASS);
+        }
+      }
+    }
     if (Array.isArray(body.children)) {
       for (const child of body.children) {
         if (child?.type === 'paragraph' && child.sectionProps) {
@@ -774,8 +828,472 @@ function getDirectTableStructure(table: HTMLElement): DirectTableStructure {
   return { colgroup, usesSectionContainers, allRows, rowBodyParentTag };
 }
 
-function createDefaultDomMeasurer(): DocxPaginationMeasurer {
+interface CellBlockPartition {
+  cell: HTMLElement;
+  headBlocks: HTMLElement[];
+  tailBlocks: HTMLElement[];
+  usedContentEnd: number;
+  lastMarginBottom: number;
+  availableInsideCell: number;
+}
+
+function getRowCellElements(row: HTMLElement): HTMLElement[] {
+  return Array.from(row.children).filter((el) => {
+    const tag = el.tagName?.toUpperCase();
+    return tag === 'TD' || tag === 'TH';
+  }) as HTMLElement[];
+}
+
+function isElementHidden(el: HTMLElement): boolean {
+  if (el.style?.display === 'none') return true;
+  const cs = getSafeComputedStyle(el);
+  return cs?.display === 'none';
+}
+
+function hasVerticalWritingMode(el: HTMLElement): boolean {
+  const inlineMode = el.style?.writingMode;
+  if (inlineMode && inlineMode.includes('vertical')) return true;
+  const cs = getSafeComputedStyle(el);
+  return Boolean(cs?.writingMode && cs.writingMode.includes('vertical'));
+}
+
+function clearExplicitBoxHeight(el: HTMLElement): void {
+  if (!el.style) return;
+  el.style.height = '';
+  el.style.minHeight = '';
+}
+
+function partitionCellBlocks(
+  cell: HTMLElement,
+  availableInsideCell: number,
+  section: HTMLElement,
+  allowEmptySplit: boolean,
+  maxPageHeightPx: number,
+  measurer: DocxPaginationMeasurer,
+  splitNestedTable: (
+    nestedTable: HTMLElement,
+    avail: number,
+    allowEmpty: boolean,
+  ) => { head: HTMLElement; tail: HTMLElement } | null,
+  recursionDepth: number,
+): CellBlockPartition {
+  const children = Array.from(cell.children) as HTMLElement[];
+  if (children.length === 0) {
+    return {
+      cell,
+      headBlocks: [],
+      tailBlocks: [],
+      usedContentEnd: 0,
+      lastMarginBottom: 0,
+      availableInsideCell,
+    };
+  }
+  if (availableInsideCell <= 0 && !allowEmptySplit) {
+    return {
+      cell,
+      headBlocks: [],
+      tailBlocks: children,
+      usedContentEnd: 0,
+      lastMarginBottom: 0,
+      availableInsideCell,
+    };
+  }
+
+  const metrics = children.map((el) => measurer.measureBlock(el, section));
+  const headBlocks: HTMLElement[] = [];
+  let tailBlocks: HTMLElement[] = [];
+  let usedContentEnd = 0;
+  let lastMarginBottom = 0;
+  const effectiveMaxPage = maxPageHeightPx > 0 ? maxPageHeightPx : Math.max(availableInsideCell, 1);
+
+  for (let idx = 0; idx < children.length; idx += 1) {
+    const block = children[idx];
+    const m = metrics[idx];
+
+    if (headBlocks.length > 0 || !allowEmptySplit) {
+      const groupEnd = computeKeepNextGroupEnd(children, metrics, idx, effectiveMaxPage);
+      if (groupEnd > idx) {
+        const onCurrentEnd = measureGroupHeight(
+          children,
+          metrics,
+          idx,
+          groupEnd,
+          usedContentEnd,
+          lastMarginBottom,
+        );
+        if (onCurrentEnd > availableInsideCell + FIT_TOLERANCE_PX) {
+          const onFreshEnd = measureGroupHeight(children, metrics, idx, groupEnd, 0, 0);
+          if (onFreshEnd <= effectiveMaxPage + FIT_TOLERANCE_PX) {
+            tailBlocks = children.slice(idx);
+            break;
+          }
+        }
+      }
+    }
+
+    const topGap = headBlocks.length > 0 ? collapseMargins(lastMarginBottom, m.marginTop) : m.marginTop;
+    const nextEnd = usedContentEnd + topGap + m.height;
+    if (nextEnd <= availableInsideCell + FIT_TOLERANCE_PX) {
+      headBlocks.push(block);
+      usedContentEnd = nextEnd;
+      lastMarginBottom = m.marginBottom;
+      continue;
+    }
+
+    const availableForBlock = availableInsideCell - (usedContentEnd + topGap);
+    const tag = block.tagName?.toUpperCase();
+    const allowEmptyBlockSplit = allowEmptySplit && headBlocks.length === 0;
+    let splitResult: { head: HTMLElement; tail: HTMLElement } | null = null;
+
+    if (availableForBlock > 0 || allowEmptyBlockSplit) {
+      if (tag === 'P') {
+        splitResult = measurer.splitParagraph(block, availableForBlock, section, allowEmptyBlockSplit);
+      } else if (tag === 'TABLE' && recursionDepth < MAX_TABLE_SPLIT_DEPTH) {
+        splitResult = splitNestedTable(block, availableForBlock, allowEmptyBlockSplit);
+      }
+    }
+
+    if (splitResult) {
+      const headMetrics = measurer.measureBlock(splitResult.head, section);
+      headBlocks.push(splitResult.head);
+      usedContentEnd += topGap + headMetrics.height;
+      lastMarginBottom = headMetrics.marginBottom;
+      tailBlocks = [splitResult.tail, ...children.slice(idx + 1)];
+      break;
+    }
+
+    if (allowEmptyBlockSplit) {
+      headBlocks.push(block);
+      usedContentEnd = nextEnd;
+      lastMarginBottom = m.marginBottom;
+      tailBlocks = children.slice(idx + 1);
+      break;
+    }
+
+    tailBlocks = children.slice(idx);
+    break;
+  }
+
   return {
+    cell,
+    headBlocks,
+    tailBlocks,
+    usedContentEnd,
+    lastMarginBottom,
+    availableInsideCell,
+  };
+}
+
+function splitTableRow(
+  row: HTMLElement,
+  rowAvailablePx: number,
+  section: HTMLElement,
+  allowEmptyRowSplit: boolean,
+  maxArticleHeightPx: number | undefined,
+  measurer: DocxPaginationMeasurer,
+  splitNestedTable: (
+    nestedTable: HTMLElement,
+    avail: number,
+    allowEmpty: boolean,
+  ) => { head: HTMLElement; tail: HTMLElement } | null,
+  recursionDepth: number,
+): { rowHead: HTMLElement; rowTail: HTMLElement } | null {
+  const allCells = getRowCellElements(row);
+  if (allCells.length === 0) return null;
+
+  const maxPageHeight = maxArticleHeightPx && maxArticleHeightPx > 0 ? maxArticleHeightPx : rowAvailablePx;
+  const visibleSet = new Set<HTMLElement>();
+  const partitions = new Map<HTMLElement, CellBlockPartition>();
+
+  let anyHead = false;
+  let anyTail = false;
+
+  for (const cell of allCells) {
+    if (isElementHidden(cell)) continue;
+    if (hasVerticalWritingMode(cell)) return null;
+    visibleSet.add(cell);
+
+    const cs = getSafeComputedStyle(cell);
+    const topChrome =
+      readNumericStylePx(cell, cs, 'borderTopWidth') + readNumericStylePx(cell, cs, 'paddingTop');
+    const bottomChrome =
+      readNumericStylePx(cell, cs, 'borderBottomWidth') + readNumericStylePx(cell, cs, 'paddingBottom');
+    const availableInsideCell = rowAvailablePx - topChrome - bottomChrome;
+
+    const part = partitionCellBlocks(
+      cell,
+      availableInsideCell,
+      section,
+      allowEmptyRowSplit,
+      maxPageHeight,
+      measurer,
+      splitNestedTable,
+      recursionDepth,
+    );
+    partitions.set(cell, part);
+    if (part.headBlocks.length > 0) anyHead = true;
+    if (part.tailBlocks.length > 0) anyTail = true;
+  }
+
+  if (!anyHead || !anyTail) {
+    return null;
+  }
+
+  const rowHead = row;
+  const rowTail = row.cloneNode(false) as HTMLElement;
+  stripDuplicateIds(rowTail);
+  clearExplicitBoxHeight(rowHead);
+  clearExplicitBoxHeight(rowTail);
+
+  for (const cell of allCells) {
+    if (!visibleSet.has(cell)) {
+      const clonedHidden = cell.cloneNode(true) as HTMLElement;
+      stripDuplicateIds(clonedHidden);
+      rowTail.appendChild(clonedHidden);
+      continue;
+    }
+
+    const part = partitions.get(cell)!;
+    clearExplicitBoxHeight(cell);
+    const cellTail = cell.cloneNode(false) as HTMLElement;
+    stripDuplicateIds(cellTail);
+    clearExplicitBoxHeight(cellTail);
+
+    if (
+      part.headBlocks.length > 0 &&
+      part.tailBlocks.length > 0 &&
+      part.usedContentEnd + part.lastMarginBottom > part.availableInsideCell + FIT_TOLERANCE_PX
+    ) {
+      const lastHead = part.headBlocks[part.headBlocks.length - 1];
+      const clamped = Math.max(0, Math.floor(part.availableInsideCell - part.usedContentEnd));
+      lastHead.style.marginBottom = `${clamped}px`;
+    }
+
+    for (const blk of part.tailBlocks) {
+      cellTail.appendChild(blk);
+    }
+    rowTail.appendChild(cellTail);
+  }
+
+  return { rowHead, rowTail };
+}
+
+function canSplitRowInternally(
+  rows: HTMLElement[],
+  rowIdx: number,
+  safeAfter: boolean[],
+  rowHeightPx: number,
+  availableHeightPx: number,
+  isPageEmpty: boolean,
+  bestSplitRow: number,
+): { eligible: boolean; visibleCells: HTMLElement[]; hasMultiBlockCell: boolean; hasAnyBlock: boolean } {
+  const empty = { eligible: false, visibleCells: [], hasMultiBlockCell: false, hasAnyBlock: false };
+  const row = rows[rowIdx];
+  if (!row) return empty;
+  if (!safeAfter[rowIdx] || (rowIdx > 0 && !safeAfter[rowIdx - 1])) {
+    return empty;
+  }
+
+  const allowCantSplitOverride =
+    isPageEmpty && bestSplitRow < 0 && rowHeightPx > availableHeightPx + FIT_TOLERANCE_PX;
+  if (hasClass(row, DOCX_TR_CANT_SPLIT_CLASS) && !allowCantSplitOverride) {
+    return empty;
+  }
+
+  const visibleCells = getRowCellElements(row).filter((c) => !isElementHidden(c));
+  if (visibleCells.length === 0) return empty;
+
+  let hasAnyBlock = false;
+  let hasMultiBlockCell = false;
+  for (const cell of visibleCells) {
+    if (hasVerticalWritingMode(cell)) return empty;
+    const count = cell.children.length;
+    if (count >= 1) hasAnyBlock = true;
+    if (count >= 2) hasMultiBlockCell = true;
+  }
+
+  return { eligible: hasAnyBlock, visibleCells, hasMultiBlockCell, hasAnyBlock };
+}
+
+function splitTableInternal(
+  table: HTMLElement,
+  availableHeightPx: number,
+  section: HTMLElement,
+  isPageEmpty: boolean,
+  maxArticleHeightPx: number | undefined,
+  measurer: DocxPaginationMeasurer,
+  recursionDepth: number,
+): { head: HTMLElement; tail: HTMLElement } | null {
+  const structure = getDirectTableStructure(table);
+  const rows = structure.allRows;
+  if (rows.length === 0) return null;
+
+  const safeAfter = computeSafeTableSplitBoundaries(rows);
+  let headerCount = 0;
+  while (headerCount < rows.length && hasClass(rows[headerCount], DOCX_TBL_HEADER_CLASS)) {
+    headerCount += 1;
+  }
+  if (headerCount >= rows.length) {
+    headerCount = 0;
+  } else if (headerCount > 0 && !safeAfter[headerCount - 1]) {
+    while (headerCount < rows.length && !safeAfter[headerCount - 1]) {
+      headerCount += 1;
+    }
+    if (headerCount >= rows.length) headerCount = 0;
+  }
+
+  const tableRect = table.getBoundingClientRect();
+  const tableOffsetHeight = table.offsetHeight || tableRect.height;
+  const cssScale = tableOffsetHeight > 0 && tableRect.height > 0 ? tableRect.height / tableOffsetHeight : 1;
+
+  if (headerCount > 0 && !isPageEmpty) {
+    const headerBottomPx = (rows[headerCount - 1].getBoundingClientRect().bottom - tableRect.top) / cssScale;
+    if (headerBottomPx > availableHeightPx + FIT_TOLERANCE_PX) {
+      return null;
+    }
+  }
+
+  let bestSplitRow = -1;
+  for (let r = headerCount; r < rows.length - 1; r += 1) {
+    if (!safeAfter[r]) continue;
+    const rowRect = rows[r].getBoundingClientRect();
+    const rowBottomPx = (rowRect.bottom - tableRect.top) / cssScale;
+    if (rowBottomPx <= availableHeightPx + FIT_TOLERANCE_PX) {
+      bestSplitRow = r;
+    } else {
+      break;
+    }
+  }
+
+  let tailRows: HTMLElement[] | null = null;
+  const targetRowIdx = bestSplitRow >= 0 ? bestSplitRow + 1 : headerCount;
+  const targetRow = rows[targetRowIdx];
+
+  if (targetRow) {
+    const targetRect = targetRow.getBoundingClientRect();
+    const targetTopRelPx = (targetRect.top - tableRect.top) / cssScale;
+    const targetHeightPx = targetRect.height / cssScale;
+    const rowAvailablePx = availableHeightPx - targetTopRelPx;
+    const rowCheck = canSplitRowInternally(
+      rows,
+      targetRowIdx,
+      safeAfter,
+      targetHeightPx,
+      availableHeightPx,
+      isPageEmpty,
+      bestSplitRow,
+    );
+
+    const tallRowThreshold = Math.max(
+      INTRA_ROW_MIN_TALL_ROW_PX,
+      (maxArticleHeightPx ?? 0) * INTRA_ROW_TALL_PAGE_RATIO,
+    );
+    const exceedsFullPage = Boolean(
+      maxArticleHeightPx && targetHeightPx > maxArticleHeightPx + FIT_TOLERANCE_PX,
+    );
+    const isEmptyPageOverflow = isPageEmpty && bestSplitRow < 0;
+    const isSingleColTallRow =
+      rowCheck.visibleCells.length === 1 &&
+      targetHeightPx >= tallRowThreshold &&
+      (rowCheck.hasMultiBlockCell || exceedsFullPage);
+
+    const shouldSplitRow =
+      rowCheck.eligible &&
+      (isEmptyPageOverflow ||
+        (rowAvailablePx >= MIN_SPLIT_HEIGHT_PX && (exceedsFullPage || isSingleColTallRow)));
+
+    if (shouldSplitRow) {
+      const splitRowRes = splitTableRow(
+        targetRow,
+        rowAvailablePx,
+        section,
+        isEmptyPageOverflow,
+        maxArticleHeightPx,
+        measurer,
+        (nestedTbl, avail, allowEmpty) =>
+          splitTableInternal(
+            nestedTbl,
+            avail,
+            section,
+            allowEmpty,
+            maxArticleHeightPx,
+            measurer,
+            recursionDepth + 1,
+          ),
+        recursionDepth,
+      );
+      if (splitRowRes) {
+        tailRows = [splitRowRes.rowTail, ...rows.slice(targetRowIdx + 1)];
+      }
+    }
+  }
+
+  if (!tailRows) {
+    if (rows.length <= 1) return null;
+    if (bestSplitRow < 0) {
+      if (!isPageEmpty) return null;
+      for (let r = headerCount; r < rows.length - 1; r += 1) {
+        if (safeAfter[r]) {
+          bestSplitRow = r;
+          break;
+        }
+      }
+      if (bestSplitRow < 0) return null;
+    }
+    tailRows = rows.slice(bestSplitRow + 1);
+  }
+
+  const tableHead = table;
+  const tableTail = table.cloneNode(false) as HTMLElement;
+  stripDuplicateIds(tableTail);
+  clearExplicitBoxHeight(tableHead);
+  clearExplicitBoxHeight(tableTail);
+
+  if (structure.colgroup) {
+    tableTail.appendChild(structure.colgroup.cloneNode(true));
+  }
+
+  const clonedHeaderRows: HTMLElement[] = [];
+  for (let h = 0; h < headerCount; h += 1) {
+    const clonedRow = rows[h].cloneNode(true) as HTMLElement;
+    stripDuplicateIds(clonedRow);
+    clonedHeaderRows.push(clonedRow);
+  }
+
+  if (structure.usesSectionContainers) {
+    if (clonedHeaderRows.length > 0 && typeof document !== 'undefined') {
+      const thead = document.createElement('thead');
+      for (const hr of clonedHeaderRows) thead.appendChild(hr);
+      tableTail.appendChild(thead);
+    }
+    const bodyContainer =
+      structure.rowBodyParentTag === 'TBODY' && typeof document !== 'undefined'
+        ? document.createElement('tbody')
+        : tableTail;
+    if (clonedHeaderRows.length > 0 && typeof document === 'undefined') {
+      for (const hr of clonedHeaderRows) bodyContainer.appendChild(hr);
+    }
+    for (const tr of tailRows) {
+      bodyContainer.appendChild(tr);
+    }
+    if (bodyContainer !== tableTail) {
+      tableTail.appendChild(bodyContainer);
+    }
+  } else {
+    for (const hr of clonedHeaderRows) tableTail.appendChild(hr);
+    for (const tr of tailRows) tableTail.appendChild(tr);
+  }
+
+  tableHead.style.marginBottom = '0px';
+  tableTail.style.marginTop = '0px';
+  moveSectionEndClasses(tableHead, tableTail);
+
+  tableHead.parentNode?.insertBefore(tableTail, tableHead.nextSibling);
+  return { head: tableHead, tail: tableTail };
+}
+
+function createDefaultDomMeasurer(): DocxPaginationMeasurer {
+  const measurer: DocxPaginationMeasurer = {
     getSectionMinHeightPx(section) {
       const cs = getSafeComputedStyle(section);
       const fromCs = cs ? parseCssLengthToPx(cs.minHeight) : null;
@@ -908,100 +1426,19 @@ function createDefaultDomMeasurer(): DocxPaginationMeasurer {
       return { head: pHead, tail: pTail };
     },
 
-    splitTable(table, availableHeightPx, _section, isPageEmpty) {
-      const structure = getDirectTableStructure(table);
-      const rows = structure.allRows;
-      if (rows.length <= 1) return null;
-
-      const safeAfter = computeSafeTableSplitBoundaries(rows);
-      let headerCount = 0;
-      while (headerCount < rows.length && hasClass(rows[headerCount], DOCX_TBL_HEADER_CLASS)) {
-        headerCount += 1;
-      }
-      if (headerCount >= rows.length) {
-        headerCount = 0;
-      } else if (headerCount > 0 && !safeAfter[headerCount - 1]) {
-        while (headerCount < rows.length && !safeAfter[headerCount - 1]) {
-          headerCount += 1;
-        }
-        if (headerCount >= rows.length) headerCount = 0;
-      }
-
-      const tableRect = table.getBoundingClientRect();
-      const tableOffsetHeight = table.offsetHeight || tableRect.height;
-      const cssScale = tableOffsetHeight > 0 && tableRect.height > 0 ? tableRect.height / tableOffsetHeight : 1;
-
-      let bestSplitRow = -1;
-      for (let r = headerCount; r < rows.length - 1; r += 1) {
-        if (!safeAfter[r]) continue;
-        const rowRect = rows[r].getBoundingClientRect();
-        const rowBottomPx = (rowRect.bottom - tableRect.top) / cssScale;
-        if (rowBottomPx <= availableHeightPx + FIT_TOLERANCE_PX) {
-          bestSplitRow = r;
-        } else {
-          break;
-        }
-      }
-
-      if (bestSplitRow < 0) {
-        if (!isPageEmpty) return null;
-        for (let r = headerCount; r < rows.length - 1; r += 1) {
-          if (safeAfter[r]) {
-            bestSplitRow = r;
-            break;
-          }
-        }
-        if (bestSplitRow < 0) return null;
-      }
-
-      const tableHead = table;
-      const tableTail = table.cloneNode(false) as HTMLElement;
-      stripDuplicateIds(tableTail);
-
-      if (structure.colgroup) {
-        tableTail.appendChild(structure.colgroup.cloneNode(true));
-      }
-
-      const clonedHeaderRows: HTMLElement[] = [];
-      for (let h = 0; h < headerCount; h += 1) {
-        const clonedRow = rows[h].cloneNode(true) as HTMLElement;
-        stripDuplicateIds(clonedRow);
-        clonedHeaderRows.push(clonedRow);
-      }
-
-      const tailRows = rows.slice(bestSplitRow + 1);
-      if (structure.usesSectionContainers) {
-        if (clonedHeaderRows.length > 0 && typeof document !== 'undefined') {
-          const thead = document.createElement('thead');
-          for (const hr of clonedHeaderRows) thead.appendChild(hr);
-          tableTail.appendChild(thead);
-        }
-        const bodyContainer =
-          structure.rowBodyParentTag === 'TBODY' && typeof document !== 'undefined'
-            ? document.createElement('tbody')
-            : tableTail;
-        if (clonedHeaderRows.length > 0 && typeof document === 'undefined') {
-          for (const hr of clonedHeaderRows) bodyContainer.appendChild(hr);
-        }
-        for (const tr of tailRows) {
-          bodyContainer.appendChild(tr);
-        }
-        if (bodyContainer !== tableTail) {
-          tableTail.appendChild(bodyContainer);
-        }
-      } else {
-        for (const hr of clonedHeaderRows) tableTail.appendChild(hr);
-        for (const tr of tailRows) tableTail.appendChild(tr);
-      }
-
-      tableHead.style.marginBottom = '0px';
-      tableTail.style.marginTop = '0px';
-      moveSectionEndClasses(tableHead, tableTail);
-
-      tableHead.parentNode?.insertBefore(tableTail, tableHead.nextSibling);
-      return { head: tableHead, tail: tableTail };
+    splitTable(table, availableHeightPx, section, isPageEmpty, maxArticleHeightPx) {
+      return splitTableInternal(
+        table,
+        availableHeightPx,
+        section,
+        isPageEmpty,
+        maxArticleHeightPx,
+        measurer,
+        0,
+      );
     },
   };
+  return measurer;
 }
 
 interface ArticlePagePlan {
@@ -1202,7 +1639,13 @@ function planSingleSectionPages(
       if (tag === 'P') {
         splitResult = measurer.splitParagraph(block, availableForBlock, origSection, !hasContentOnPage);
       } else if (tag === 'TABLE') {
-        splitResult = measurer.splitTable(block, availableForBlock, origSection, !hasContentOnPage);
+        splitResult = measurer.splitTable(
+          block,
+          availableForBlock,
+          origSection,
+          !hasContentOnPage,
+          maxArticleHeightPx,
+        );
       }
 
       if (splitResult) {

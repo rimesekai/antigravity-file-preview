@@ -3727,6 +3727,243 @@ describe('docxPaginator Word 无预渲染分页符几何自动分页测试', () 
     assert.deepEqual(pages[1].children[0].children, [img2, cap2]);
     assert.deepEqual(pages[2].children[0].children, [img3, cap3]);
   });
+
+  it('collectDocxPaginationMeta 正确采集 XML 中 <w:cantSplit/> 行标记并忽略 val=0/false', async () => {
+    const {
+      DOCX_TR_CANT_SPLIT_CLASS,
+      collectDocxPaginationMeta,
+    } = await import('../src/utils/docxPaginator.ts');
+
+    const mkXmlEl = (localName, attrs = [], children = []) => ({
+      localName,
+      attributes: attrs.map(([name, value]) => ({ name, value })),
+      children,
+    });
+
+    const trCantSplit = mkXmlEl('tr', [], [mkXmlEl('trPr', [], [mkXmlEl('cantSplit')])]);
+    const trDisabled = mkXmlEl('tr', [], [
+      mkXmlEl('trPr', [], [mkXmlEl('cantSplit', [['w:val', '0']])]),
+    ]);
+    const trNormal = mkXmlEl('tr', [], [mkXmlEl('trPr')]);
+    const xmlRoot = mkXmlEl('document', [], [
+      mkXmlEl('body', [], [mkXmlEl('tbl', [], [trCantSplit, trDisabled, trNormal])]),
+    ]);
+
+    const r0 = { type: 'row', children: [] };
+    const r1 = { type: 'row', children: [] };
+    const r2 = { type: 'row', children: [] };
+
+    collectDocxPaginationMeta({
+      documentPart: {
+        _xmlDocument: { firstElementChild: xmlRoot },
+        body: {
+          props: {},
+          children: [{ type: 'table', children: [r0, r1, r2] }],
+        },
+      },
+    });
+
+    assert.ok(r0.className?.includes(DOCX_TR_CANT_SPLIT_CLASS));
+    assert.equal(Boolean(r1.className?.includes(DOCX_TR_CANT_SPLIT_CLASS)), false);
+    assert.equal(Boolean(r2.className?.includes(DOCX_TR_CANT_SPLIT_CLASS)), false);
+  });
+
+  it('外层大表格单行超高时执行行内块级切分（含 trHeight 清理、keepNext 粘连与嵌套表格切分），消除首页空白', async () => {
+    const {
+      DOCX_KEEP_NEXT_CLASS,
+      DOCX_TR_CANT_SPLIT_CLASS,
+      paginateOverflowDocxSections,
+    } = await import('../src/utils/docxPaginator.ts');
+    const { MockElement, MockText } = createMockDomEnv();
+
+    const makeDynamicCell = () => {
+      const td = new MockElement('td');
+      Object.defineProperty(td, 'offsetHeight', {
+        configurable: true,
+        get() {
+          return this.children.reduce((sum, ch) => sum + (ch.offsetHeight || 0), 0);
+        },
+      });
+      td.cloneNode = function cloneTd(deep = false) {
+        const copy = makeDynamicCell();
+        copy._className = this._className;
+        copy.style = { ...this.style };
+        copy.attributes = { ...this.attributes };
+        copy.rowSpan = this.rowSpan;
+        if (deep) {
+          for (const ch of this.childNodes) copy.appendChild(ch.cloneNode(true));
+        }
+        return copy;
+      };
+      return td;
+    };
+
+    const makeDynamicRow = (opts = {}) => {
+      const tr = new MockElement('tr', opts);
+      Object.defineProperty(tr, 'offsetHeight', {
+        configurable: true,
+        get() {
+          const contentMax = this.children.reduce(
+            (max, ch) => Math.max(max, ch.offsetHeight || 0),
+            0,
+          );
+          const inlineH = Number.parseFloat(this.style?.height ?? '');
+          return Number.isFinite(inlineH) && inlineH > contentMax ? inlineH : contentMax;
+        },
+      });
+      tr.getBoundingClientRect = function rectTr() {
+        let top = 0;
+        if (this.parentNode) {
+          for (const sib of this.parentNode.children) {
+            if (sib === this) break;
+            if (sib.tagName === 'TR') top += sib.offsetHeight;
+          }
+        }
+        const h = this.offsetHeight;
+        return { top, bottom: top + h, height: h };
+      };
+      tr.cloneNode = function cloneTr(deep = false) {
+        const copy = makeDynamicRow({
+          className: this._className,
+          style: { ...this.style },
+          attributes: { ...this.attributes },
+        });
+        if (deep) {
+          for (const ch of this.childNodes) copy.appendChild(ch.cloneNode(true));
+        }
+        return copy;
+      };
+      return tr;
+    };
+
+    const stage = new MockElement('div');
+    const wrapper = new MockElement('div', { className: 'docx-wrapper' });
+    const section = new MockElement('section', {
+      className: 'docx',
+      height: 1220,
+      style: { minHeight: '400px' },
+    });
+    const article = new MockElement('article');
+    Object.defineProperty(article, 'offsetHeight', {
+      configurable: true,
+      get() {
+        return this.children.reduce((sum, ch) => sum + (ch.offsetHeight || 0), 0);
+      },
+    });
+
+    // 模拟实验报告页首 3 个标题段落（共 120px，页内容区最大高度 400px，剩余 280px）
+    const title1 = new MockElement('p', { height: 40 });
+    title1.appendChild(new MockText('实验5.15 稳压电路的特性与设计'));
+    const title2 = new MockElement('p', { height: 40 });
+    title2.appendChild(new MockText('实验日期：2026/11/23'));
+    const title3 = new MockElement('p', { height: 40 });
+    title3.appendChild(new MockText('实验时段：14:00-17:20'));
+
+    const outerTable = new MockElement('table');
+    outerTable.getBoundingClientRect = function rectTbl() {
+      const h = this.offsetHeight;
+      return { top: 0, bottom: h, height: h };
+    };
+
+    // Row 0（无 cantSplit，带 Word trHeight=600px 且内容为 5 个段落共 500px，超出首页剩余 280px 与整页 400px）
+    const row0 = makeDynamicRow({ style: { height: '600px' } });
+    const cell0 = makeDynamicCell();
+    const r0p1 = new MockElement('p', { height: 100 });
+    r0p1.appendChild(new MockText('实验目的'));
+    const r0p2 = new MockElement('p', { height: 100 });
+    r0p2.appendChild(new MockText('实验仪器'));
+    // r0p3 (keepNext) + r0p4 共 200px：页1仅剩 80px，应整组推到页2
+    const r0p3 = new MockElement('p', { className: DOCX_KEEP_NEXT_CLASS, height: 100 });
+    r0p3.appendChild(new MockText('图 5.15.1'));
+    const r0p4 = new MockElement('p', { height: 100 });
+    r0p4.appendChild(new MockText('图注 5.15.1'));
+    const r0p5 = new MockElement('p', { height: 100 });
+    r0p5.appendChild(new MockText('原理推导'));
+    for (const p of [r0p1, r0p2, r0p3, r0p4, r0p5]) cell0.appendChild(p);
+    row0.appendChild(cell0);
+
+    // Row 1：含嵌套 3 行小表格与普通段落（页2放不下全部时也会在行内切分，包括切分嵌套表格）
+    const row1 = makeDynamicRow({ style: { height: '500px' } });
+    const cell1 = makeDynamicCell();
+    const r1p1 = new MockElement('p', { height: 60 });
+    r1p1.appendChild(new MockText('数据处理'));
+    const nestedTbl = new MockElement('table');
+    nestedTbl.getBoundingClientRect = function rectNested() {
+      const h = this.offsetHeight;
+      return { top: 0, bottom: h, height: h };
+    };
+    for (let k = 0; k < 3; k += 1) {
+      const nRow = makeDynamicRow({ className: DOCX_TR_CANT_SPLIT_CLASS });
+      const nCell = makeDynamicCell();
+      const nPara = new MockElement('p', { height: 80 });
+      nPara.appendChild(new MockText(`表行${k}`));
+      nCell.appendChild(nPara);
+      nRow.appendChild(nCell);
+      nestedTbl.appendChild(nRow);
+    }
+    const r1p2 = new MockElement('p', { height: 120 });
+    r1p2.appendChild(new MockText('实验总结'));
+    cell1.appendChild(r1p1);
+    cell1.appendChild(nestedTbl);
+    cell1.appendChild(r1p2);
+    row1.appendChild(cell1);
+
+    outerTable.appendChild(row0);
+    outerTable.appendChild(row1);
+    article.appendChild(title1);
+    article.appendChild(title2);
+    article.appendChild(title3);
+    article.appendChild(outerTable);
+    section.appendChild(article);
+    wrapper.appendChild(section);
+    stage.appendChild(wrapper);
+
+    const prevGcs = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (el) => ({
+      minHeight: el.style?.minHeight ?? '',
+      borderTopWidth: '0px',
+      borderBottomWidth: '0px',
+      paddingTop: '0px',
+      paddingBottom: '0px',
+      marginTop: el.style?.marginTop ?? '0px',
+      marginBottom: el.style?.marginBottom ?? '0px',
+      columnCount: 'auto',
+      display: el.style?.display ?? '',
+      writingMode: el.style?.writingMode ?? '',
+    });
+
+    try {
+      await paginateOverflowDocxSections(stage, {
+        hasLastRenderedPageBreak: false,
+        evenAndOddHeaders: false,
+        sectionMetas: [{ sectProps: {} }],
+      });
+    } finally {
+      globalThis.getComputedStyle = prevGcs;
+    }
+
+    const pages = stage.querySelectorAll('.docx-wrapper > section.docx');
+    assert.ok(pages.length >= 3, `expected >= 3 pages, got ${pages.length}`);
+
+    // 页1 必须同时包含 3 个标题段落与 Row 0 拆分后的前两段（r0p1, r0p2），不能留白
+    const p1Blocks = pages[0].children[0].children;
+    assert.equal(p1Blocks.length, 4);
+    assert.equal(p1Blocks[3].tagName, 'TABLE');
+    const p1Row0 = p1Blocks[3].children[0];
+    assert.equal(p1Row0.style.height, '');
+    assert.deepEqual(p1Row0.children[0].children, [r0p1, r0p2]);
+
+    // 页2 应包含 keepNext 成组推进的 r0p3 + r0p4 与 r0p5，并在剩余空间内切入 Row 1 的 r1p1 + 嵌套表格前 1 行
+    const p2Table = pages[1].children[0].children[0];
+    const p2Rows = p2Table.children;
+    assert.deepEqual(p2Rows[0].children[0].children, [r0p3, r0p4, r0p5]);
+    assert.equal(p2Rows[0].style.height, '');
+    // 每页高度均不超过单页上限 400px
+    for (const pg of pages) {
+      const artH = pg.children[0].children.reduce((s, el) => s + el.offsetHeight, 0);
+      assert.ok(artH <= 400, `page content height ${artH} exceeded 400px`);
+    }
+  });
 });
 
 describe('图片 (.jpg / .jpeg / .png) 预览后端挂载与布局几何测试', () => {
