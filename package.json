@@ -1,6 +1,6 @@
 {
   "name": "file-preview",
-  "version": "0.5.3",
+  "version": "0.5.4",
   "private": true,
   "type": "module",
   "description": "Antigravity 侧边栏 PPT / Word / Excel / PDF / 音视频 (MP4/WebM/MP3/FLAC) / 全格式图片 / HTML 文件预览插件",
@@ -46,7 +46,8 @@
     "build:server": "node scripts/build-server.mjs",
     "build": "npm run build:ui && npm run build:server",
     "test": "node --test tests/server.test.mjs",
-    "install:local": "node scripts/install-local.mjs"
+    "install:local": "node scripts/install-local.mjs",
+    "pack:release": "node scripts/pack-release.mjs"
   },
   "dependencies": {
     "@aiden0z/pptx-renderer": "^1.4.0",

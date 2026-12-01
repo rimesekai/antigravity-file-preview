@@ -1,5 +1,13 @@
 # 更新日志 / Changelog
 
+## v0.5.4 (2026-12-01)
+
+### 发行规范与市场适配 / Packaging & Marketplace Compliance
+- **规范化插件清单并接入 AGY Market 收录配置**：
+  - **对齐官方 15 字段 `plugin.json` 白名单**：移除非白名单顶层键 `category`，将 `suggestedPrompts` 精简为 3 条、`description` 控制在 400 字符以内，并补充作者主页 `url`；
+  - **新增 `agy-market.json` 扩展配置**：声明多分类（`productivity`、`creative-media`）、搜索标签、预览截图路径、支持平台与自包含 Release 资产名 `file-preview.tar.gz`；
+  - **新增自包含 Release 打包脚本（`scripts/pack-release.mjs` / `npm run pack:release`）**：仅打包运行时产物（`dist/`、`sidecars/`、`skills/`、`rules/`、`assets/`、清单与文档）为 `dist/file-preview.tar.gz` 并生成 `.sha256` 校验文件，避免源码归档触发 `ERR_UNBUNDLED_NPM_DEPS`。
+
 ## v0.5.3 (2026-11-29)
 
 ### 修复与优化 / Fixes & Improvements

@@ -5,4 +5,7 @@ node_modules/
 .DS_Store
 Thumbs.db
 WORKLOG*.md
+dist/*.tar.gz
+dist/*.sha256
+
 

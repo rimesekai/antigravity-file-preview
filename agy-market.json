@@ -1,0 +1,26 @@
+{
+  "schemaVersion": 1,
+  "pluginRoot": ".",
+  "categories": ["productivity", "creative-media"],
+  "tags": [
+    "file-preview",
+    "sidebar",
+    "pptx",
+    "docx",
+    "xlsx",
+    "pdf",
+    "video",
+    "audio",
+    "image",
+    "html"
+  ],
+  "screenshots": [
+    "assets/screenshots/welcome-light.png",
+    "assets/screenshots/welcome-dark.png",
+    "assets/screenshots/preview-ppt-light.png",
+    "assets/screenshots/preview-ppt-dark.png"
+  ],
+  "platforms": ["win32", "darwin", "linux"],
+  "releaseAsset": "file-preview.tar.gz",
+  "preservePaths": []
+}

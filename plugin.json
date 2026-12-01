@@ -1,14 +1,14 @@
 {
   "name": "file-preview",
   "displayName": "File Preview",
-  "version": "0.5.3",
-  "description": "High-fidelity local file preview in the Antigravity sidebar for PPT (.pptx), Word (.docx with full-text search), Excel (.xlsx / .xls / .csv / .tsv with multi-sheet switching, formula bar, and merged cells), PDF (.pdf with >20MB HTTP Range streaming), Video (.mp4 / .webm streaming), Audio (.mp3 / .wav / .m4a / .ogg / .flac streaming), Images (.jpg / .jpeg / .png / .webp / .gif / .svg / .bmp / .ico / .avif with zoom, pan, rotate, and transparency backdrop), and HTML (.html / .htm), with automatic Chinese/English UI.",
+  "version": "0.5.4",
+  "description": "High-fidelity Antigravity sidebar preview for PPT (.pptx), Word (.docx with search), Excel (.xlsx/.xls/.csv/.tsv with multi-sheet, formulas & merged cells), PDF (.pdf >20MB HTTP Range streaming), Video (.mp4/.webm), Audio (.mp3/.wav/.m4a/.ogg/.flac), Images (.jpg/.png/.webp/.gif/.svg/.avif with zoom & rotate), and HTML, with bilingual UI.",
   "logo": "assets/logo.svg",
-  "category": "Productivity",
   "license": "MIT",
   "author": {
     "name": "rimesekai",
-    "email": "353441533+rimesekai@users.noreply.github.com"
+    "email": "353441533+rimesekai@users.noreply.github.com",
+    "url": "https://github.com/rimesekai"
   },
   "homepage": "https://github.com/rimesekai/antigravity-file-preview",
   "repository": "https://github.com/rimesekai/antigravity-file-preview",
@@ -36,10 +36,8 @@
     "html"
   ],
   "suggestedPrompts": [
-    "Preview a local .pptx presentation, .docx document, or .xlsx spreadsheet in the File Preview sidebar",
-    "Inspect multi-sheet .xlsx / .xls / .csv / .tsv workbooks with formulas and merged cells in File Preview",
-    "Stream and preview large >20MB .pdf documents, .mp4/.webm videos, or .mp3/.flac audio in File Preview",
-    "Preview, zoom, and rotate local images (.jpg, .png, .webp, .gif, .svg, .avif) in File Preview",
-    "Preview a local .html web page in the isolated File Preview sidebar"
+    "Preview local .pptx, .docx, or .xlsx/.csv files in the File Preview sidebar",
+    "Stream large >20MB .pdf, .mp4/.webm video, or .mp3/.flac audio in File Preview",
+    "Inspect and zoom local images or .html pages in the File Preview sidebar"
   ]
 }
