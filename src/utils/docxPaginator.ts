@@ -551,8 +551,13 @@ export function normalizeDocxAutoLineHeight(stageEl: HTMLElement): void {
         ? measureFontNormalRatio(stageEl, domInfo.fontFamily, fontRatioCache)
         : null;
 
-      if (domInfo && !p.style?.fontSize) {
-        p.style.fontSize = `${domInfo.fontSizePx}px`;
+      if (domInfo) {
+        if (!p.style?.fontSize) {
+          p.style.fontSize = `${domInfo.fontSizePx}px`;
+        }
+        if (!p.style?.fontFamily && domInfo.fontFamily) {
+          p.style.fontFamily = domInfo.fontFamily;
+        }
       }
 
       let rawFactor: number | null = null;

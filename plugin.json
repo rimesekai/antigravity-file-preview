@@ -1,7 +1,7 @@
 {
   "name": "file-preview",
   "displayName": "File Preview",
-  "version": "0.5.5",
+  "version": "0.5.6",
   "description": "High-fidelity Antigravity sidebar preview for PPT (.pptx), Word (.docx with search), Excel (.xlsx/.xls/.csv/.tsv with multi-sheet, formulas & merged cells), PDF (.pdf >20MB HTTP Range streaming), Video (.mp4/.webm), Audio (.mp3/.wav/.m4a/.ogg/.flac), Images (.jpg/.png/.webp/.gif/.svg/.avif with zoom & rotate), and HTML, with bilingual UI.",
   "logo": "assets/logo.svg",
   "license": "MIT",

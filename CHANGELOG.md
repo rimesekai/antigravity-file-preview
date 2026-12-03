@@ -1,5 +1,12 @@
 # 更新日志 / Changelog
 
+## v0.5.6 (2026-12-03)
+
+### 修复与优化 / Fixes & Improvements
+- **修复 Word（`.docx`）段落 CSS strut 字体不一致导致的 1px 行框撑高与尾页单行溢出问题**：
+  - **同步主 `<span>` `fontFamily` 到 `<p>`（`src/utils/docxPaginator.ts`）**：`normalizeDocxAutoLineHeight` 在浏览器 DOM 下同时将主 `<span>` 的 `fontSize` 与 `fontFamily` 写入无显式内联字体的 `<p>`，消除宿主 UI 字体与正文（如 `Anthropic Mono/Sans CJK`）的基线差异撑高，使实测长文档分页页数与页尾边界完全对齐 Microsoft Word；
+  - **测试覆盖**：在 `tests/server.test.mjs` 新增 `<p>` 同步 `fontSize` 与 `fontFamily` 的单元测试，全量 19 个套件共 67 项测试全部通过。
+
 ## v0.5.5 (2026-12-03)
 
 ### 修复与优化 / Fixes & Improvements

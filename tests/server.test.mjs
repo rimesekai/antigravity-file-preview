@@ -3663,6 +3663,59 @@ describe('docxPaginator Word 无预渲染分页符几何自动分页测试', () 
     assert.match(styleEl.textContent, /line-height:\s*18pt;/);
   });
 
+  it('normalizeDocxAutoLineHeight 在浏览器 DOM 下同步主 span 的 fontSize 与 fontFamily 到 <p> 消除基线撑高', async () => {
+    const { normalizeDocxAutoLineHeight } = await import('../src/utils/docxPaginator.ts');
+    const { MockElement, MockText } = createMockDomEnv();
+
+    const stage = new MockElement('div');
+    const para = new MockElement('p', { style: { lineHeight: '1.15' } });
+    const span = new MockElement('span', {
+      style: { fontSize: '10.6667px', fontFamily: '"Anthropic Mono CJK"' },
+    });
+    span.appendChild(new MockText('# // Version 2025.2'));
+    para.appendChild(span);
+
+    const explicitFontPara = new MockElement('p', {
+      style: { lineHeight: '1.15', fontFamily: 'Consolas' },
+    });
+    const span2 = new MockElement('span', {
+      style: { fontSize: '10.6667px', fontFamily: '"Anthropic Mono CJK"' },
+    });
+    span2.appendChild(new MockText('code'));
+    explicitFontPara.appendChild(span2);
+
+    stage.appendChild(para);
+    stage.appendChild(explicitFontPara);
+
+    const prevDocument = globalThis.document;
+    const prevGcs = globalThis.getComputedStyle;
+    globalThis.document = {
+      createElement: (tag) => {
+        const el = new MockElement(tag);
+        el.getBoundingClientRect = () => ({ top: 0, bottom: 125, height: 125 });
+        return el;
+      },
+    };
+    globalThis.getComputedStyle = (el) => ({
+      fontSize: el.style?.fontSize || '13px',
+      fontFamily: el.style?.fontFamily || 'system-ui, sans-serif',
+      lineHeight: el.style?.lineHeight || 'normal',
+      verticalAlign: 'baseline',
+    });
+
+    try {
+      normalizeDocxAutoLineHeight(stage);
+      assert.equal(para.style.fontSize, '10.6667px');
+      assert.equal(para.style.fontFamily, '"Anthropic Mono CJK"');
+      assert.equal(para.style.lineHeight, '1.869');
+      // 段落自身已有显式 fontFamily 时不覆盖
+      assert.equal(explicitFontPara.style.fontFamily, 'Consolas');
+    } finally {
+      globalThis.document = prevDocument;
+      globalThis.getComputedStyle = prevGcs;
+    }
+  });
+
   it('超过半页的 keepNext 大图及无 keepNext 纯图+短图注均整组推入下一页，不把图注拆散到下一页', async () => {
     const {
       DOCX_KEEP_NEXT_CLASS,
