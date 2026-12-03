@@ -21,6 +21,11 @@ const INDIVISIBLE_SELECTOR = 'img, svg, canvas, table, video, audio, iframe, obj
 const MEDIA_ONLY_SELECTOR = 'img, svg, canvas';
 const UNITLESS_LINE_HEIGHT_VALUE_RE = /^\d+(?:\.\d+)?$/;
 const STYLE_UNITLESS_LINE_HEIGHT_RE = /(line-height\s*:\s*)(\d+(?:\.\d+)?)(\s*(?:;|(?=\})))/gi;
+const DOC_DEFAULT_P_LINE_HEIGHT_RE = /\.docx\s+p\s*\{[^}]*?line-height\s*:\s*(\d+(?:\.\d+)?)\s*(?:;|(?=\}))/i;
+const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
+const LEGACY_CJK_FONT_RE = /simsun|nsimsun|simhei|kaiti|fangsong|stheiti|stsong|stkaiti|stfangsong/i;
+const CJK_FONT_RE =
+  /cjk|yahei|pingfang|noto\s*(?:sans|serif|mono).*?(?:sc|tc|jp|kr|cjk)|source\s*han|dengxian|yu\s*gothic|yu\s*mincho|meiryo|ms\s*(?:mincho|gothic)|malgun|batang|hiragino/i;
 const LINE_HEIGHT_NORMALIZED_ATTR = 'data-fp-lh-normalized';
 
 export interface DocxPaginationSectionMeta {
@@ -126,7 +131,18 @@ function resolveStyleKeepFlags(
   return { keepNext, keepLines };
 }
 
-function collectXmlTrCantSplitFlags(doc: any): boolean[] {
+interface XmlTrRowFlags {
+  cantSplit: boolean;
+  tblHeader: boolean;
+}
+
+function isXmlTrPrFlagEnabled(prop: any): boolean {
+  const val = getXmlAttr(prop, ['w:val', 'val']);
+  const lowered = val?.trim().toLowerCase();
+  return lowered !== '0' && lowered !== 'false' && lowered !== 'off';
+}
+
+function collectXmlTrRowFlags(doc: any): XmlTrRowFlags[] {
   const rootEl = doc?.documentPart?._xmlDocument?.firstElementChild;
   if (!rootEl || !rootEl.children) return [];
 
@@ -139,21 +155,24 @@ function collectXmlTrCantSplitFlags(doc: any): boolean[] {
   }
   if (!xmlBody) return [];
 
-  const flags: boolean[] = [];
+  const flags: XmlTrRowFlags[] = [];
   const walkXml = (el: any): void => {
     if (!el || !el.children) return;
     if (getLocalXmlName(el) === 'tr') {
       let cantSplit = false;
+      let tblHeader = false;
       for (const ch of Array.from(el.children as ArrayLike<any>)) {
         if (getLocalXmlName(ch) !== 'trPr' || !ch.children) continue;
         for (const prop of Array.from(ch.children as ArrayLike<any>)) {
-          if (getLocalXmlName(prop) !== 'cantSplit') continue;
-          const val = getXmlAttr(prop, ['w:val', 'val']);
-          const lowered = val?.trim().toLowerCase();
-          cantSplit = lowered !== '0' && lowered !== 'false' && lowered !== 'off';
+          const propName = getLocalXmlName(prop);
+          if (propName === 'cantSplit') {
+            cantSplit = isXmlTrPrFlagEnabled(prop);
+          } else if (propName === 'tblHeader') {
+            tblHeader = isXmlTrPrFlagEnabled(prop);
+          }
         }
       }
-      flags.push(cantSplit);
+      flags.push({ cantSplit, tblHeader });
     }
     for (const ch of Array.from(el.children as ArrayLike<any>)) {
       walkXml(ch);
@@ -230,11 +249,14 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
   const body = doc.documentPart?.body;
   if (body) {
     walkBody(body);
-    const cantSplitFlags = collectXmlTrCantSplitFlags(doc);
-    if (cantSplitFlags.length === rowNodes.length) {
+    const rowFlags = collectXmlTrRowFlags(doc);
+    if (rowFlags.length === rowNodes.length) {
       for (let i = 0; i < rowNodes.length; i += 1) {
-        if (cantSplitFlags[i]) {
+        if (rowFlags[i].cantSplit) {
           appendClassName(rowNodes[i], DOCX_TR_CANT_SPLIT_CLASS);
+        }
+        if (rowFlags[i].tblHeader) {
+          appendClassName(rowNodes[i], DOCX_TBL_HEADER_CLASS);
         }
       }
     }
@@ -372,15 +394,116 @@ export function sanitizeDocxPageBackground(doc: any): void {
   }
 }
 
+function measureFontNormalRatio(
+  stageEl: HTMLElement,
+  fontFamily: string,
+  cache: Map<string, number>,
+): number | null {
+  const cached = cache.get(fontFamily);
+  if (cached !== undefined) return cached;
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return null;
+  }
+  const probe = document.createElement('span');
+  probe.style.position = 'absolute';
+  probe.style.visibility = 'hidden';
+  probe.style.pointerEvents = 'none';
+  probe.style.fontFamily = fontFamily;
+  probe.style.fontSize = '100px';
+  probe.style.lineHeight = 'normal';
+  probe.textContent = 'Ag';
+  stageEl.appendChild(probe);
+  const h = probe.getBoundingClientRect?.().height ?? 0;
+  probe.remove();
+  if (!Number.isFinite(h) || h < 50) return null;
+  const ratio = h / 100;
+  cache.set(fontFamily, ratio);
+  return ratio;
+}
+
+function getParagraphDominantFont(p: HTMLElement): { fontSizePx: number; fontFamily: string } | null {
+  if (typeof p.querySelectorAll !== 'function') return null;
+  const spans = Array.from(p.querySelectorAll<HTMLElement>('span'));
+  let maxAnyFs = 0;
+  let maxAnyFont = '';
+  let maxMainFs = 0;
+  let maxMainFont = '';
+
+  for (const sp of spans) {
+    const txt = sp.textContent ?? '';
+    if (txt.length === 0) continue;
+    const scs = getSafeComputedStyle(sp);
+    if (!scs) continue;
+    const sfs = Number.parseFloat(scs.fontSize);
+    if (!Number.isFinite(sfs) || sfs <= 0) continue;
+    if (sfs > maxAnyFs) {
+      maxAnyFs = sfs;
+      maxAnyFont = scs.fontFamily;
+    }
+    const vAlign = scs.verticalAlign;
+    const isScript = vAlign === 'super' || vAlign === 'sub' || Boolean(sp.closest?.('sup, sub'));
+    if (!isScript && sfs > maxMainFs) {
+      maxMainFs = sfs;
+      maxMainFont = scs.fontFamily;
+    }
+  }
+
+  if (maxMainFs > 0) {
+    return { fontSizePx: maxMainFs, fontFamily: maxMainFont };
+  }
+  if (maxAnyFs > 0) {
+    return { fontSizePx: maxAnyFs, fontFamily: maxAnyFont };
+  }
+  return null;
+}
+
+function hasNamedDocxStyleClass(p: HTMLElement): boolean {
+  const classes = p.classList ? Array.from(p.classList) : (p.className ?? '').split(/\s+/);
+  return classes.some((cls) => cls.startsWith('docx_') && cls !== 'docx');
+}
+
 /**
- * 修正 docx-preview 将 Word <w:spacing w:lineRule="auto"/> 直接映射为 CSS 无单位 line-height 造成的行高偏矮问题：
- * Word 中单倍行距 (240) 约为字号的 1.3 倍自然行框高度，而在 CSS 中无单位 line-height 直接乘以 font-size。
- * 本函数将 <style> 规则与正文段落上的纯数字无单位 line-height 统一乘以 1.3（跳过纯图片段落与已处理节点）。
+ * 修正 docx-preview 将 Word <w:spacing w:lineRule="auto"/> 直接映射为 CSS 无单位 line-height 造成的行高偏差：
+ * - 非浏览器测试环境回退使用 1.3 倍系数保持兼容性；
+ * - 在真实浏览器 DOM 中先采集段落原始样式快照与默认段落行高，修正 <p> 继承宿主 13px 字号导致的 strut 撑高，
+ *   再结合字体自身 normal 行高与 CJK 排版系数校准实际行距，同时对未显式设行距的表格单元格回退单倍行距。
  */
 export function normalizeDocxAutoLineHeight(stageEl: HTMLElement): void {
   if (typeof stageEl?.querySelectorAll !== 'function') return;
 
   const styles = Array.from(stageEl.querySelectorAll<HTMLElement>('style'));
+  const paragraphs = Array.from(stageEl.querySelectorAll<HTMLElement>('p'));
+  const hasRealDomLayout =
+    typeof document !== 'undefined' &&
+    typeof document.createElement === 'function' &&
+    typeof getComputedStyle === 'function';
+
+  let docDefaultParaLineHeight: number | null = null;
+  if (hasRealDomLayout) {
+    for (const styleEl of styles) {
+      if (styleEl.getAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR) === '1') continue;
+      const m = DOC_DEFAULT_P_LINE_HEIGHT_RE.exec(styleEl.textContent ?? '');
+      if (m) {
+        const parsed = Number.parseFloat(m[1]);
+        if (Number.isFinite(parsed) && parsed > 0) {
+          docDefaultParaLineHeight = parsed;
+        }
+      }
+    }
+  }
+
+  const snapshots = hasRealDomLayout
+    ? paragraphs.map((p) => {
+        const pcs = getSafeComputedStyle(p);
+        return {
+          p,
+          inlineLh: p.style?.lineHeight?.trim() ?? '',
+          fsBefore: pcs ? Number.parseFloat(pcs.fontSize) : Number.NaN,
+          lhBefore: pcs?.lineHeight ?? '',
+        };
+      })
+    : [];
+
   for (const styleEl of styles) {
     if (styleEl.getAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR) === '1') continue;
     const cssText = styleEl.textContent ?? '';
@@ -400,8 +523,10 @@ export function normalizeDocxAutoLineHeight(stageEl: HTMLElement): void {
     styleEl.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
   }
 
-  const paragraphs = Array.from(stageEl.querySelectorAll<HTMLElement>('p'));
-  for (const p of paragraphs) {
+  const fontRatioCache = new Map<string, number>();
+
+  for (let i = 0; i < paragraphs.length; i += 1) {
+    const p = paragraphs[i];
     if (p.getAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR) === '1') continue;
     if (typeof p.closest === 'function' && p.closest('header, footer')) {
       p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
@@ -415,6 +540,55 @@ export function normalizeDocxAutoLineHeight(stageEl: HTMLElement): void {
       }
       p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
       continue;
+    }
+
+    if (hasRealDomLayout) {
+      const snap = snapshots[i];
+      const pcsAfter = getSafeComputedStyle(p);
+      const lhAfter = pcsAfter?.lineHeight ?? '';
+      const domInfo = getParagraphDominantFont(p);
+      const normalRatio = domInfo
+        ? measureFontNormalRatio(stageEl, domInfo.fontFamily, fontRatioCache)
+        : null;
+
+      if (domInfo && !p.style?.fontSize) {
+        p.style.fontSize = `${domInfo.fontSizePx}px`;
+      }
+
+      let rawFactor: number | null = null;
+      if (UNITLESS_LINE_HEIGHT_VALUE_RE.test(snap.inlineLh)) {
+        rawFactor = Number.parseFloat(snap.inlineLh);
+      } else if (
+        lhAfter !== snap.lhBefore &&
+        snap.lhBefore !== 'normal' &&
+        snap.lhBefore.endsWith('px') &&
+        Number.isFinite(snap.fsBefore) &&
+        snap.fsBefore > 0
+      ) {
+        const computedFactor = Number.parseFloat(snap.lhBefore) / snap.fsBefore;
+        const inTableCell = typeof p.closest === 'function' && Boolean(p.closest('td, th'));
+        const matchesDocDefault =
+          docDefaultParaLineHeight !== null &&
+          Math.abs(computedFactor - docDefaultParaLineHeight) < 0.02;
+        if (inTableCell && matchesDocDefault && !hasNamedDocxStyleClass(p)) {
+          rawFactor = 1.0;
+        } else {
+          rawFactor = computedFactor;
+        }
+      }
+
+      if (rawFactor !== null && rawFactor > 0 && domInfo && normalRatio !== null) {
+        const text = (p.textContent ?? '').trim();
+        let targetSingle = normalRatio;
+        if (LEGACY_CJK_FONT_RE.test(domInfo.fontFamily)) {
+          targetSingle = Math.max(normalRatio, WORD_AUTO_LINE_HEIGHT_RATIO);
+        } else if (CJK_FONT_RE.test(domInfo.fontFamily) || CJK_CHAR_RE.test(text)) {
+          targetSingle = normalRatio * WORD_AUTO_LINE_HEIGHT_RATIO;
+        }
+        p.style.lineHeight = `${Number((rawFactor * targetSingle).toFixed(3))}`;
+        p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+        continue;
+      }
     }
 
     if (UNITLESS_LINE_HEIGHT_VALUE_RE.test(rawLineHeight)) {
@@ -1457,6 +1631,58 @@ function isSplittableLongTextParagraph(el: HTMLElement, metric: BlockBoxMetrics)
   return metric.height > MIN_SPLIT_HEIGHT_PX * 2;
 }
 
+function estimateTableKeepPrefixHeight(table: HTMLElement, totalTableHeight: number): number {
+  const structure = getDirectTableStructure(table);
+  const rows = structure.allRows;
+  if (rows.length <= 1) return totalTableHeight;
+
+  const safeAfter = computeSafeTableSplitBoundaries(rows);
+  let headerCount = 0;
+  while (headerCount < rows.length && hasClass(rows[headerCount], DOCX_TBL_HEADER_CLASS)) {
+    headerCount += 1;
+  }
+  if (headerCount >= rows.length) {
+    headerCount = 0;
+  } else if (headerCount > 0 && !safeAfter[headerCount - 1]) {
+    while (headerCount < rows.length && !safeAfter[headerCount - 1]) {
+      headerCount += 1;
+    }
+    if (headerCount >= rows.length) headerCount = 0;
+  }
+
+  let firstSafeIdx = -1;
+  for (let r = headerCount; r < rows.length - 1; r += 1) {
+    if (safeAfter[r]) {
+      firstSafeIdx = r;
+      break;
+    }
+  }
+  if (firstSafeIdx < 0) return totalTableHeight;
+
+  const tableRect = table.getBoundingClientRect?.();
+  const rowRect = rows[firstSafeIdx].getBoundingClientRect?.();
+  const tableOffsetHeight = table.offsetHeight || tableRect?.height || 0;
+  const cssScale =
+    tableOffsetHeight > 0 && tableRect && tableRect.height > 0
+      ? tableRect.height / tableOffsetHeight
+      : 1;
+
+  if (tableRect && rowRect && rowRect.bottom > tableRect.top) {
+    const prefixH = (rowRect.bottom - tableRect.top) / cssScale;
+    if (!hasClass(rows[firstSafeIdx], DOCX_TR_CANT_SPLIT_CLASS) && prefixH > MIN_SPLIT_HEIGHT_PX * 2) {
+      const headerRect = headerCount > 0 ? rows[headerCount - 1].getBoundingClientRect?.() : null;
+      const headerBottom =
+        headerRect && headerRect.bottom > tableRect.top
+          ? (headerRect.bottom - tableRect.top) / cssScale
+          : 0;
+      return Math.min(totalTableHeight, prefixH, headerBottom + Math.max(MIN_SPLIT_HEIGHT_PX, 64));
+    }
+    return Math.min(totalTableHeight, prefixH);
+  }
+
+  return totalTableHeight;
+}
+
 function measureGroupHeight(
   queue: HTMLElement[],
   metrics: BlockBoxMetrics[],
@@ -1472,10 +1698,14 @@ function measureGroupHeight(
     const gap = i === startIdx && initialUsedEnd === 0 && initialLastMarginBottom === 0
       ? m.marginTop
       : collapseMargins(lastMb, m.marginTop);
-    const effectiveHeight =
-      i === endIdx && isSplittableLongTextParagraph(queue[i], m)
-        ? Math.min(m.height, Math.max(MIN_SPLIT_HEIGHT_PX, 64))
-        : m.height;
+    let effectiveHeight = m.height;
+    if (i === endIdx) {
+      if (isSplittableLongTextParagraph(queue[i], m)) {
+        effectiveHeight = Math.min(m.height, Math.max(MIN_SPLIT_HEIGHT_PX, 64));
+      } else if (queue[i].tagName?.toUpperCase() === 'TABLE') {
+        effectiveHeight = estimateTableKeepPrefixHeight(queue[i], m.height);
+      }
+    }
     usedEnd += gap + effectiveHeight;
     lastMb = m.marginBottom;
   }

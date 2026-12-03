@@ -49,6 +49,8 @@
   display: flex;
   flex-direction: column;
   align-items: center;
+  line-height: normal;
+  text-rendering: auto;
 }
 
 .fp-word-stage .docx-wrapper > section.docx {

@@ -3964,6 +3964,153 @@ describe('docxPaginator Word 无预渲染分页符几何自动分页测试', () 
       assert.ok(artH <= 400, `page content height ${artH} exceeded 400px`);
     }
   });
+
+  it('collectDocxPaginationMeta 直接从 XML 采集无 val 属性的 <w:tblHeader/> 并在 val=0/false 时跳过', async () => {
+    const {
+      DOCX_TBL_HEADER_CLASS,
+      collectDocxPaginationMeta,
+    } = await import('../src/utils/docxPaginator.ts');
+
+    const mkXmlEl = (localName, attrs = [], children = []) => ({
+      localName,
+      attributes: attrs.map(([name, value]) => ({ name, value })),
+      children,
+    });
+
+    const trHeader = mkXmlEl('tr', [], [mkXmlEl('trPr', [], [mkXmlEl('tblHeader'), mkXmlEl('cantSplit')])]);
+    const trDisabled = mkXmlEl('tr', [], [
+      mkXmlEl('trPr', [], [mkXmlEl('tblHeader', [['w:val', '0']])]),
+    ]);
+    const trBody = mkXmlEl('tr', [], [mkXmlEl('trPr', [], [mkXmlEl('cantSplit')])]);
+    const xmlRoot = mkXmlEl('document', [], [
+      mkXmlEl('body', [], [mkXmlEl('tbl', [], [trHeader, trDisabled, trBody])]),
+    ]);
+
+    // 模拟 docx-preview 对 <w:tblHeader/> 误设 isHeader: null 的场景
+    const r0 = { type: 'row', isHeader: null, children: [] };
+    const r1 = { type: 'row', isHeader: null, children: [] };
+    const r2 = { type: 'row', isHeader: null, children: [] };
+
+    collectDocxPaginationMeta({
+      documentPart: {
+        _xmlDocument: { firstElementChild: xmlRoot },
+        body: {
+          props: {},
+          children: [{ type: 'table', children: [r0, r1, r2] }],
+        },
+      },
+    });
+
+    assert.ok(r0.className?.includes(DOCX_TBL_HEADER_CLASS));
+    assert.equal(Boolean(r1.className?.includes(DOCX_TBL_HEADER_CLASS)), false);
+    assert.equal(Boolean(r2.className?.includes(DOCX_TBL_HEADER_CLASS)), false);
+  });
+
+  it('keepNext 标题后接可拆分多行表格时仅按表头+首数据行粘连，不整表推页留白也不孤立表头', async () => {
+    const {
+      DOCX_KEEP_NEXT_CLASS,
+      DOCX_TBL_HEADER_CLASS,
+      DOCX_TR_CANT_SPLIT_CLASS,
+      paginateOverflowDocxSections,
+    } = await import('../src/utils/docxPaginator.ts');
+    const { MockElement, MockText } = createMockDomEnv();
+
+    const makeScenario = (introHeight) => {
+      const stage = new MockElement('div');
+      const wrapper = new MockElement('div', { className: 'docx-wrapper' });
+      const section = new MockElement('section', {
+        className: 'docx',
+        height: 1200,
+        style: { minHeight: '400px' },
+      });
+      const article = new MockElement('article');
+
+      const intro = new MockElement('p', { height: introHeight });
+      intro.appendChild(new MockText('前置内容'));
+
+      const heading = new MockElement('p', { className: DOCX_KEEP_NEXT_CLASS, height: 30 });
+      heading.appendChild(new MockText('5.2 仿真表格'));
+
+      const tbl = new MockElement('table', { height: 350, rect: { top: 0, bottom: 350, height: 350 } });
+      const rows = [];
+      // Row 0: tblHeader (40px), Row 1..4: cantSplit data rows (80px each => total 360px, fits in 400px page!)
+      const r0 = new MockElement('tr', {
+        className: `${DOCX_TBL_HEADER_CLASS} ${DOCX_TR_CANT_SPLIT_CLASS}`,
+        height: 40,
+        rect: { top: 0, bottom: 40, height: 40 },
+      });
+      r0.appendChild(new MockElement('td'));
+      rows.push(r0);
+      tbl.appendChild(r0);
+
+      for (let i = 0; i < 4; i += 1) {
+        const top = 40 + i * 80;
+        const r = new MockElement('tr', {
+          className: DOCX_TR_CANT_SPLIT_CLASS,
+          height: 80,
+          rect: { top, bottom: top + 80, height: 80 },
+        });
+        r.appendChild(new MockElement('td'));
+        rows.push(r);
+        tbl.appendChild(r);
+      }
+
+      article.appendChild(intro);
+      article.appendChild(heading);
+      article.appendChild(tbl);
+      section.appendChild(article);
+      wrapper.appendChild(section);
+      stage.appendChild(wrapper);
+      return { stage, heading };
+    };
+
+    const prevGcs = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = (el) => ({
+      minHeight: el.style?.minHeight ?? '',
+      borderTopWidth: '0px',
+      borderBottomWidth: '0px',
+      paddingTop: '0px',
+      paddingBottom: '0px',
+      marginTop: el.style?.marginTop ?? '0px',
+      marginBottom: el.style?.marginBottom ?? '0px',
+      columnCount: 'auto',
+      display: el.style?.display ?? '',
+      writingMode: el.style?.writingMode ?? '',
+    });
+
+    try {
+      // 场景A：页1剩余 200px，足以容纳 heading(30) + header(40) + row1(80) = 150px
+      // heading 应留在页1并切分表格，不能把整个 360px 表格推到页2留下 200px 空白
+      const sA = makeScenario(200);
+      await paginateOverflowDocxSections(sA.stage, {
+        hasLastRenderedPageBreak: false,
+        evenAndOddHeaders: false,
+        sectionMetas: [{ sectProps: {} }],
+      });
+      const pagesA = sA.stage.querySelectorAll('.docx-wrapper > section.docx');
+      assert.equal(pagesA.length, 2);
+      assert.equal(pagesA[0].children[0].children[1], sA.heading);
+      assert.equal(pagesA[0].children[0].children[2].tagName, 'TABLE');
+      assert.equal(pagesA[0].children[0].children[2].children.length, 2); // header + row1
+      assert.equal(pagesA[1].children[0].children[0].children.length, 4); // cloned header + row2..4
+
+      // 场景B：页1仅剩 80px，放得下 heading(30)+header(40)=70px 但放不下 row1(80px)
+      // heading 与整张表格首行必须一起推入页2，不能把 heading 或单独表头留在页1
+      const sB = makeScenario(320);
+      await paginateOverflowDocxSections(sB.stage, {
+        hasLastRenderedPageBreak: false,
+        evenAndOddHeaders: false,
+        sectionMetas: [{ sectProps: {} }],
+      });
+      const pagesB = sB.stage.querySelectorAll('.docx-wrapper > section.docx');
+      assert.equal(pagesB.length, 2);
+      assert.equal(pagesB[0].children[0].children.length, 1); // 只有 intro
+      assert.equal(pagesB[1].children[0].children[0], sB.heading);
+      assert.equal(pagesB[1].children[0].children[1].tagName, 'TABLE');
+    } finally {
+      globalThis.getComputedStyle = prevGcs;
+    }
+  });
 });
 
 describe('图片 (.jpg / .jpeg / .png) 预览后端挂载与布局几何测试', () => {
