@@ -1,5 +1,14 @@
 # 更新日志 / Changelog
 
+## v0.5.5 (2026-12-03)
+
+### 修复与优化 / Fixes & Improvements
+- **对齐 Word（`.docx`）预览分页与实际分页表现，修复表头丢失、行高偏差与表格推页留白问题**：
+  - **XML 补充采集 `<w:tblHeader/>` 表头行标记（`src/utils/docxPaginator.ts`）**：修复 `docx-preview` 解析无 `w:val` 属性的 `<w:tblHeader/>` 返回 `null` 导致 `fp-docx-tbl-header` 缺失的问题，从文档 XML `<w:trPr>` 同步采集 `tblHeader` 与 `cantSplit`，避免表头行被孤立在页底且确保跨页续表顶部自动重复表头；
+  - **隔离宿主样式并按字体真实度量校准行高（`src/renderers/renderers.css`、`src/utils/docxPaginator.ts`）**：在 `.fp-word-stage .docx-wrapper` 重置宿主 `line-height` 与 `text-rendering`，修正 `<p>` 继承 `13px` 字号导致的 CSS strut 撑高，并结合字体自身 `normal` 行高、CJK 1.3 倍行框规则与表格 `TableNormal` 单倍行距回退精准还原行距；
+  - **优化 `keepNext` 标题后接可拆分表格的前缀估算（`src/utils/docxPaginator.ts`）**：`measureGroupHeight` 对结尾可拆分 `TABLE` 仅按表头行 + 首数据行估算最小粘连高度，消除标题+大表整组推页造成的大片留白或标题孤立；
+  - **测试覆盖**：在 `tests/server.test.mjs` 新增无 `w:val` `<w:tblHeader/>` 采集及 `keepNext` 标题+可拆分表格单元测试，全量 19 个套件共 66 项测试全部通过。
+
 ## v0.5.4 (2026-12-01)
 
 ### 发行规范与市场适配 / Packaging & Marketplace Compliance
