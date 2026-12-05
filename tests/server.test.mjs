@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -14,7 +15,7 @@ import { registerHooks } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as XLSX from 'xlsx';
 
 const PKG_VERSION = JSON.parse(
@@ -4587,6 +4588,74 @@ describe('Word 页面背景色 (<w:background>) 保留与边界处理测试', ()
     };
     sanitizeDocxPageBackground(vmlDoc);
     assert.equal(vmlDoc.documentPart.body.cssStyle['background-color'], '#FAF6EE');
+  });
+});
+
+describe('插件元数据、扩展名清单与文档链接一致性守卫', () => {
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+
+  /**
+   * 从服务端 Map 字面量源码中提取单引号扩展名列表（例如 `['.pptx', 'ppt']`）。
+   * @param {string} source
+   * @param {string} mapName
+   * @returns {string[]}
+   */
+  function extractMapExtensions(source, mapName) {
+    const startIdx = source.indexOf(`const ${mapName} = new Map([`);
+    assert.ok(startIdx >= 0, `未找到 ${mapName} 定义`);
+    const endIdx = source.indexOf(']);', startIdx);
+    assert.ok(endIdx > startIdx, `未找到 ${mapName} 结束标记`);
+    const block = source.slice(startIdx, endIdx);
+    return [...block.matchAll(/\['(\.[a-z0-9]+)'\s*,/g)].map((m) => m[1]).sort();
+  }
+
+  it('sidecar.json、pathSecurity 与 workspaceScanner 支持的扩展名集合完全一致，且规则与技能覆盖全部格式', () => {
+    const sidecar = JSON.parse(readFileSync(join(repoRoot, 'sidecars/viewer/sidecar.json'), 'utf8'));
+    const sidecarExts = [...sidecar.ui_config.views[0].file_extensions].sort();
+
+    const pathSecuritySrc = readFileSync(join(repoRoot, 'server/pathSecurity.mjs'), 'utf8');
+    const scannerSrc = readFileSync(join(repoRoot, 'server/workspaceScanner.mjs'), 'utf8');
+
+    const securityExts = extractMapExtensions(pathSecuritySrc, 'SUPPORTED_FORMATS');
+    const scannerExts = extractMapExtensions(scannerSrc, 'SUPPORTED_EXTS');
+
+    assert.deepEqual(securityExts, sidecarExts, 'pathSecurity.mjs 与 sidecar.json 扩展名不一致');
+    assert.deepEqual(scannerExts, sidecarExts, 'workspaceScanner.mjs 与 sidecar.json 扩展名不一致');
+
+    const expectedLink = '[File Preview](sidecar://file-preview/viewer/?auto_open=false)';
+    for (const relPath of ['rules/AGENTS.md', 'skills/file-preview/SKILL.md']) {
+      const text = readFileSync(join(repoRoot, relPath), 'utf8');
+      assert.ok(text.includes(expectedLink), `${relPath} 缺少标准 Sidecar 链接 ${expectedLink}`);
+      for (const ext of sidecarExts) {
+        assert.ok(text.includes(ext), `${relPath} 遗漏了已支持的扩展名 ${ext}`);
+      }
+    }
+  });
+
+  it('package.json 与 plugin.json 的版本号保持同步', () => {
+    const pluginJson = JSON.parse(readFileSync(join(repoRoot, 'plugin.json'), 'utf8'));
+    assert.equal(pluginJson.version, PKG_VERSION);
+  });
+
+  it('README.md 与 README.en.md 中的本地相对路径链接全部有效且不含本机 file:/// 路径', () => {
+    for (const relDoc of ['README.md', 'README.en.md']) {
+      const content = readFileSync(join(repoRoot, relDoc), 'utf8');
+      assert.ok(!content.includes('file:///'), `${relDoc} 不应包含硬编码本机 file:/// 路径`);
+
+      const relTargets = new Set();
+      for (const match of content.matchAll(/(?:href|src)="(\.\/[^"#?]+)"/g)) {
+        relTargets.add(match[1]);
+      }
+      for (const match of content.matchAll(/\]\((\.\/[^)#?]+)\)/g)) {
+        relTargets.add(match[1]);
+      }
+
+      assert.ok(relTargets.size > 0, `${relDoc} 未提取到本地相对链接`);
+      for (const target of relTargets) {
+        const resolved = join(repoRoot, target);
+        assert.ok(existsSync(resolved), `${relDoc} 存在无效本地链接: ${target}`);
+      }
+    }
   });
 });
 

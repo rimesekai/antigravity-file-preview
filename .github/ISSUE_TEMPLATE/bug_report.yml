@@ -13,7 +13,9 @@ body:
         - Word (.docx)
         - Excel / CSV (.xlsx / .xls / .csv / .tsv)
         - PDF (.pdf)
-        - MP4 (.mp4)
+        - 视频 / Video (.mp4 / .webm)
+        - 音频 / Audio (.mp3 / .wav / .m4a / .ogg / .flac)
+        - 图片 / Image (.jpg / .png / .webp / .gif / .svg / .avif 等)
         - HTML (.html / .htm)
         - 插件安装 / 侧边栏整体 / Other
     validations:
@@ -22,7 +24,7 @@ body:
     id: version
     attributes:
       label: 插件版本 / Plugin Version
-      placeholder: 例如：v0.2.0
+      placeholder: 例如：v0.5.6
     validations:
       required: true
   - type: dropdown
