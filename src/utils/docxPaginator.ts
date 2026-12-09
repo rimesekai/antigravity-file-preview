@@ -23,9 +23,10 @@ const UNITLESS_LINE_HEIGHT_VALUE_RE = /^\d+(?:\.\d+)?$/;
 const STYLE_UNITLESS_LINE_HEIGHT_RE = /(line-height\s*:\s*)(\d+(?:\.\d+)?)(\s*(?:;|(?=\})))/gi;
 const DOC_DEFAULT_P_LINE_HEIGHT_RE = /\.docx\s+p\s*\{[^}]*?line-height\s*:\s*(\d+(?:\.\d+)?)\s*(?:;|(?=\}))/i;
 const CJK_CHAR_RE = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
-const LEGACY_CJK_FONT_RE = /simsun|nsimsun|simhei|kaiti|fangsong|stheiti|stsong|stkaiti|stfangsong/i;
+const LEGACY_CJK_FONT_RE =
+  /simsun|nsimsun|simhei|kaiti|fangsong|stheiti|stsong|stkaiti|stfangsong|stzhongsong|stxihei|stxingkai|stxinwei|stliti|lisu|youyuan|mingliu|pmingliu|dfkai|fz(?:song|shusong|xiaobiaosong|fangsong|kaiti|heiti)|宋体|新宋体|黑体|楷体|仿宋|华文(?:宋体|仿宋|楷体|黑体|细黑|中宋|行楷|新魏|隶书)|隶书|幼圆|标楷体|细明体|新细明体|方正(?:书宋|小标宋|仿宋|楷体|黑体|宋|黑)/i;
 const CJK_FONT_RE =
-  /cjk|yahei|pingfang|noto\s*(?:sans|serif|mono).*?(?:sc|tc|jp|kr|cjk)|source\s*han|dengxian|yu\s*gothic|yu\s*mincho|meiryo|ms\s*(?:mincho|gothic)|malgun|batang|hiragino/i;
+  /cjk|yahei|pingfang|noto\s*(?:sans|serif|mono).*?(?:sc|tc|jp|kr|cjk)|source\s*han|dengxian|yu\s*gothic|yu\s*mincho|meiryo|ms\s*(?:mincho|gothic)|malgun|batang|hiragino|微软雅黑|微软正黑体|等线|苹方|思源黑体|思源宋体|冬青黑体/i;
 const LINE_HEIGHT_NORMALIZED_ATTR = 'data-fp-lh-normalized';
 
 export interface DocxPaginationSectionMeta {
@@ -212,17 +213,17 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
 
   const rowNodes: Array<Record<string, any>> = [];
   const visited = new WeakSet<object>();
-  const walkBody = (node: unknown): void => {
+  const walkBody = (node: unknown, inTable = false): void => {
     if (!node || typeof node !== 'object' || visited.has(node)) return;
     visited.add(node);
 
     if (Array.isArray(node)) {
-      for (const item of node) walkBody(item);
+      for (const item of node) walkBody(item, inTable);
       return;
     }
 
     const rec = node as Record<string, any>;
-    if (rec.type === 'break' && rec.break === 'lastRenderedPageBreak') {
+    if (rec.type === 'break' && rec.break === 'lastRenderedPageBreak' && !inTable) {
       hasLastRenderedPageBreak = true;
     } else if (rec.type === 'paragraph') {
       const inherited = resolveStyleKeepFlags(rec.styleName, styleMap, defaultParaStyleId);
@@ -242,7 +243,8 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
     }
 
     if (Array.isArray(rec.children)) {
-      for (const child of rec.children) walkBody(child);
+      const nextInTable = inTable || rec.type === 'table';
+      for (const child of rec.children) walkBody(child, nextInTable);
     }
   };
 

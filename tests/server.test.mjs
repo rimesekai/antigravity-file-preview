@@ -3717,6 +3717,74 @@ describe('docxPaginator Word 无预渲染分页符几何自动分页测试', () 
     }
   });
 
+  it('normalizeDocxAutoLineHeight 正确识别宋体等本地化中文字体名，避免 1.5 倍行距二次膨胀与表格纯数字/中文行高错位', async () => {
+    const { normalizeDocxAutoLineHeight } = await import('../src/utils/docxPaginator.ts');
+    const { MockElement, MockText } = createMockDomEnv();
+
+    const stage = new MockElement('div');
+
+    const mkPara = (fontFamily, lineHeight, text) => {
+      const p = new MockElement('p', { style: { lineHeight } });
+      const sp = new MockElement('span', { style: { fontSize: '16px', fontFamily } });
+      sp.appendChild(new MockText(text));
+      p.appendChild(sp);
+      return p;
+    };
+
+    const pSimSun = mkPara('"宋体"', '1.50', '实验目的与原理说明');
+    const pMixed = mkPara('"Times New Roman", "宋体"', '1.50', 'He-Ne 激光波长测量');
+    const pFangSong = mkPara('"仿宋_GB2312"', '1.50', '仿宋排版段落');
+
+    const tbl = new MockElement('table');
+    const trHeader = new MockElement('tr');
+    const tdHeader = new MockElement('td');
+    const pTblCn = mkPara('"宋体"', '1.00', '累积条纹数');
+    tdHeader.appendChild(pTblCn);
+    trHeader.appendChild(tdHeader);
+
+    const trData = new MockElement('tr');
+    const tdData = new MockElement('td');
+    const pTblNum = mkPara('"宋体"', '1.00', '0.08102');
+    tdData.appendChild(pTblNum);
+    trData.appendChild(tdData);
+
+    tbl.appendChild(trHeader);
+    tbl.appendChild(trData);
+
+    stage.appendChild(pSimSun);
+    stage.appendChild(pMixed);
+    stage.appendChild(pFangSong);
+    stage.appendChild(tbl);
+
+    const prevDocument = globalThis.document;
+    const prevGcs = globalThis.getComputedStyle;
+    globalThis.document = {
+      createElement: (tag) => {
+        const el = new MockElement(tag);
+        el.getBoundingClientRect = () => ({ top: 0, bottom: 114, height: 114 });
+        return el;
+      },
+    };
+    globalThis.getComputedStyle = (el) => ({
+      fontSize: el.style?.fontSize || '13px',
+      fontFamily: el.style?.fontFamily || 'system-ui, sans-serif',
+      lineHeight: el.style?.lineHeight || 'normal',
+      verticalAlign: 'baseline',
+    });
+
+    try {
+      normalizeDocxAutoLineHeight(stage);
+      assert.equal(pSimSun.style.lineHeight, '1.95');
+      assert.equal(pMixed.style.lineHeight, '1.95');
+      assert.equal(pFangSong.style.lineHeight, '1.95');
+      assert.equal(pTblCn.style.lineHeight, '1.3');
+      assert.equal(pTblNum.style.lineHeight, '1.3');
+    } finally {
+      globalThis.document = prevDocument;
+      globalThis.getComputedStyle = prevGcs;
+    }
+  });
+
   it('超过半页的 keepNext 大图及无 keepNext 纯图+短图注均整组推入下一页，不把图注拆散到下一页', async () => {
     const {
       DOCX_KEEP_NEXT_CLASS,
@@ -4164,6 +4232,54 @@ describe('docxPaginator Word 无预渲染分页符几何自动分页测试', () 
     } finally {
       globalThis.getComputedStyle = prevGcs;
     }
+  });
+
+  it('collectDocxPaginationMeta 忽略表格单元格内的 lastRenderedPageBreak，仅响应顶层正文分页符并保留表内 keepNext 与 tblHeader', async () => {
+    const {
+      DOCX_KEEP_NEXT_CLASS,
+      DOCX_TBL_HEADER_CLASS,
+      collectDocxPaginationMeta,
+    } = await import('../src/utils/docxPaginator.ts');
+
+    const innerPara = {
+      type: 'paragraph',
+      keepNext: true,
+      children: [{ type: 'run', children: [{ type: 'break', break: 'lastRenderedPageBreak' }] }],
+    };
+    const tblHeaderRow = {
+      type: 'row',
+      isHeader: true,
+      children: [{ type: 'cell', children: [innerPara] }],
+    };
+    const docTableOnly = {
+      documentPart: {
+        body: {
+          props: {},
+          children: [{ type: 'table', children: [tblHeaderRow] }],
+        },
+      },
+    };
+
+    const metaTableOnly = collectDocxPaginationMeta(docTableOnly);
+    assert.equal(metaTableOnly.hasLastRenderedPageBreak, false);
+    assert.ok(innerPara.className?.includes(DOCX_KEEP_NEXT_CLASS));
+    assert.ok(tblHeaderRow.className?.includes(DOCX_TBL_HEADER_CLASS));
+
+    const docWithTopBreak = {
+      documentPart: {
+        body: {
+          props: {},
+          children: [
+            {
+              type: 'paragraph',
+              children: [{ type: 'run', children: [{ type: 'break', break: 'lastRenderedPageBreak' }] }],
+            },
+          ],
+        },
+      },
+    };
+    const metaTop = collectDocxPaginationMeta(docWithTopBreak);
+    assert.equal(metaTop.hasLastRenderedPageBreak, true);
   });
 });
 

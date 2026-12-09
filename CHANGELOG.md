@@ -1,5 +1,14 @@
 # 更新日志 / Changelog
 
+## v0.5.7 (2026-12-09)
+
+### 修复与优化 / Fixes & Improvements
+- **修复 Word（`.docx`）本地化中文字体行距膨胀与预览分页位置偏移问题**：
+  - **扩展本地化 CJK 字体匹配（`src/utils/docxPaginator.ts`）**：`LEGACY_CJK_FONT_RE` 与 `CJK_FONT_RE` 补充覆盖 Word/WPS 写入的 `宋体`、`新宋体`、`黑体`、`楷体`、`仿宋`、`华文*`、`方正*`、`微软雅黑`、`等线`、`苹方`、`思源*` 等中文局部字体名，修复 `宋体` 1.5 倍行距被误判并二次放大至 `2.22x`（对齐 Word `1.95x`）及表格内中文表头与纯数字数据行行高不一致的问题，消除跨页累积漂移与图表推页大块留白；
+  - **隔离表格单元格内的 `<w:lastRenderedPageBreak/>`（`src/utils/docxPaginator.ts`）**：`collectDocxPaginationMeta` 仅采集顶层正文段落中的预渲染分页符，避免外层表格单元格内未生效的分页符误抬高自动分页溢出阈值；
+- **文档守卫与插件规范优化**：包含自 v0.5.6 以来的插件元数据、扩展名清单与 README 本地相对链接一致性测试守卫，精简 `rules/AGENTS.md` 与 `skills/file-preview/SKILL.md`，并更新 Issue 模板；
+- **测试覆盖**：在 `tests/server.test.mjs` 新增本地化中文字体行高校准与表格内分页符隔离 2 项单元测试，全量 20 个套件共 72 项测试。
+
 ## v0.5.6 (2026-12-03)
 
 ### 修复与优化 / Fixes & Improvements
