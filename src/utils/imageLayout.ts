@@ -13,6 +13,8 @@ export interface ImageDisplayMetricsInput {
   paddingY?: number;
   fitMode: boolean;
   zoom: number;
+  /** 允许在适应视口模式下对矢量图（如 SVG）放大，默认 false（保持位图 100% 封顶） */
+  allowUpscale?: boolean;
 }
 
 export interface ImageDisplayMetrics {
@@ -61,7 +63,8 @@ export function computeImageDisplayMetrics(input: ImageDisplayMetricsInput): Ima
 
   let rawScale: number;
   if (input.fitMode) {
-    const fitRatio = Math.min(1, availW / rotatedNatW, availH / rotatedNatH);
+    const maxFitScale = input.allowUpscale ? MAX_IMAGE_ZOOM : 1;
+    const fitRatio = Math.min(maxFitScale, availW / rotatedNatW, availH / rotatedNatH);
     rawScale = Math.floor(fitRatio * 1000 + 1e-9) / 1000;
   } else {
     rawScale = Number.isFinite(input.zoom) && input.zoom > 0 ? input.zoom : 1;

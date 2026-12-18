@@ -14,6 +14,13 @@ import type {
 } from '../types/preview';
 import { createDragPanner, type DragPannerController } from '../utils/dragPanner';
 import { onLocaleChange, tr } from '../utils/i18n';
+import {
+  attachDragPannerEvents,
+  clamp,
+  isEditableTarget,
+  isRendererShortcutActive,
+  roundZoom,
+} from '../utils/rendererCommon';
 import { createWheelPager, type WheelPagerController } from '../utils/wheelPager';
 
 const MIN_ZOOM = 0.5;
@@ -37,6 +44,8 @@ interface PageSlot {
   textLayerEl: HTMLElement;
   badgeEl: HTMLElement;
   renderedScale: number | null;
+  renderSeq: number;
+  pageProxy: PDFPageProxy | null;
 }
 
 interface ThumbSlot {
@@ -49,38 +58,6 @@ interface ThumbSlot {
 interface PdfSearchMatch {
   page: number;
   matchIndexInPage: number;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function roundZoom(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!target || !(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tag = target.tagName.toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-    return true;
-  }
-  if (target.isContentEditable) {
-    return true;
-  }
-  return Boolean(target.closest('[contenteditable="true"], [role="textbox"]'));
-}
-
-function isNonWorkerFatalError(err: unknown): boolean {
-  const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
-  return (
-    name === 'PasswordException' ||
-    name === 'InvalidPDFException' ||
-    name === 'MissingPDFException' ||
-    name === 'UnexpectedResponseException'
-  );
 }
 
 function formatPdfLoadError(err: unknown): Error {
@@ -125,6 +102,7 @@ export function createPdfRenderer(): PreviewRenderer {
   let pdfDoc: PDFDocumentProxy | null = null;
   let wheelPager: WheelPagerController | null = null;
   let dragPanner: DragPannerController | null = null;
+  let detachDragPannerEvents: (() => void) | null = null;
   let pageObserver: IntersectionObserver | null = null;
   let thumbObserver: IntersectionObserver | null = null;
   let resizeObserver: ResizeObserver | null = null;
@@ -137,6 +115,8 @@ export function createPdfRenderer(): PreviewRenderer {
 
   let destroyed = false;
   let loadGeneration = 0;
+  let searchSeq = 0;
+  let focusSeq = 0;
 
   let layoutMode: PptLayoutMode = 'list';
   let thumbnailsVisible = false;
@@ -155,6 +135,8 @@ export function createPdfRenderer(): PreviewRenderer {
 
   const thumbSlots = new Map<number, ThumbSlot>();
   const thumbRenderSet = new Set<number>();
+  const visibleThumbSet = new Set<number>();
+  const activeThumbTasks = new Map<number, RenderTask>();
 
   const pageTextCache = new Map<number, string>();
   let searchQuery = '';
@@ -189,6 +171,10 @@ export function createPdfRenderer(): PreviewRenderer {
   }
 
   function cancelPageTasks(pageNum: number): void {
+    const slot = pageSlots.get(pageNum);
+    if (slot) {
+      slot.renderSeq += 1;
+    }
     const renderTask = activeRenderTasks.get(pageNum);
     if (renderTask) {
       try {
@@ -219,6 +205,7 @@ export function createPdfRenderer(): PreviewRenderer {
   }
 
   function releasePageSlot(slot: PageSlot): void {
+    slot.renderSeq += 1;
     cancelPageTasks(slot.pageNum);
     const canvases = slot.canvasWrapEl.querySelectorAll('canvas');
     canvases.forEach((canvas) => {
@@ -229,6 +216,26 @@ export function createPdfRenderer(): PreviewRenderer {
     slot.canvasWrapEl.innerHTML = '';
     slot.textLayerEl.innerHTML = '';
     slot.renderedScale = null;
+    if (slot.pageProxy && !visibleThumbSet.has(slot.pageNum)) {
+      try {
+        slot.pageProxy.cleanup();
+      } catch {
+        // ignore page cleanup error
+      }
+      slot.pageProxy = null;
+    }
+  }
+
+  function cancelThumbnailTask(pageNum: number): void {
+    const task = activeThumbTasks.get(pageNum);
+    if (task) {
+      try {
+        task.cancel();
+      } catch {
+        // ignore thumbnail cancel error
+      }
+      activeThumbTasks.delete(pageNum);
+    }
   }
 
   function disposeStage(): void {
@@ -251,6 +258,10 @@ export function createPdfRenderer(): PreviewRenderer {
     if (thumbObserver) {
       thumbObserver.disconnect();
       thumbObserver = null;
+    }
+    visibleThumbSet.clear();
+    for (const pageNum of Array.from(activeThumbTasks.keys())) {
+      cancelThumbnailTask(pageNum);
     }
     thumbRenderSet.clear();
     for (const slot of thumbSlots.values()) {
@@ -341,40 +352,88 @@ export function createPdfRenderer(): PreviewRenderer {
     const targetMatchInPage =
       activeMatch && activeMatch.page === pageNum ? activeMatch.matchIndexInPage : -1;
 
-    let pageMatchCursor = 0;
-    const spans = slot.textLayerEl.querySelectorAll('span');
+    const nodes = Array.from(slot.textLayerEl.querySelectorAll('span, br'));
+    const entries: Array<{ span: HTMLSpanElement; text: string; start: number; end: number }> = [];
+    let fullText = '';
 
-    spans.forEach((span) => {
+    for (const node of nodes) {
+      if (node.tagName === 'BR') {
+        if (fullText.length > 0 && !fullText.endsWith(' ') && !fullText.endsWith('\n')) {
+          fullText += ' ';
+        }
+        continue;
+      }
+      const span = node as HTMLSpanElement;
+      if (span.querySelector('span')) continue;
       const text = span.textContent ?? '';
-      if (!text) return;
-      const lower = text.toLowerCase();
-      if (!lower.includes(queryLower)) return;
+      if (!text) continue;
+      const start = fullText.length;
+      fullText += text;
+      entries.push({ span, text, start, end: fullText.length });
+    }
 
-      const frag = document.createDocumentFragment();
-      let pos = 0;
-      while (pos < text.length) {
-        const idx = lower.indexOf(queryLower, pos);
-        if (idx === -1) {
-          frag.appendChild(document.createTextNode(text.slice(pos)));
-          break;
-        }
-        if (idx > pos) {
-          frag.appendChild(document.createTextNode(text.slice(pos, idx)));
-        }
-        const mark = document.createElement('mark');
-        mark.className = 'fp-pdf-search-hit';
-        if (pageMatchCursor === targetMatchInPage) {
-          mark.classList.add('is-active');
-        }
-        mark.textContent = text.slice(idx, idx + searchQuery.length);
-        frag.appendChild(mark);
-        pageMatchCursor++;
-        pos = idx + searchQuery.length;
+    if (entries.length === 0) return;
+
+    const fullLower = fullText.toLowerCase();
+    const matches: Array<{ start: number; end: number; isActive: boolean }> = [];
+    let pos = 0;
+    let pageMatchCursor = 0;
+
+    while (pos < fullLower.length) {
+      const idx = fullLower.indexOf(queryLower, pos);
+      if (idx === -1) break;
+      matches.push({
+        start: idx,
+        end: idx + queryLower.length,
+        isActive: pageMatchCursor === targetMatchInPage,
+      });
+      pageMatchCursor++;
+      pos = idx + queryLower.length;
+    }
+
+    if (matches.length === 0) return;
+
+    let matchIdx = 0;
+    for (const entry of entries) {
+      while (matchIdx < matches.length && matches[matchIdx].end <= entry.start) {
+        matchIdx++;
+      }
+      if (matchIdx >= matches.length || matches[matchIdx].start >= entry.end) {
+        continue;
       }
 
-      span.textContent = '';
-      span.appendChild(frag);
-    });
+      const frag = document.createDocumentFragment();
+      let localPos = 0;
+      let cursor = matchIdx;
+
+      while (cursor < matches.length && matches[cursor].start < entry.end) {
+        const m = matches[cursor];
+        const segStart = Math.max(entry.start, m.start) - entry.start;
+        const segEnd = Math.min(entry.end, m.end) - entry.start;
+        if (segStart > localPos) {
+          frag.appendChild(document.createTextNode(entry.text.slice(localPos, segStart)));
+        }
+        if (segEnd > segStart) {
+          const mark = document.createElement('mark');
+          mark.className = m.isActive ? 'fp-pdf-search-hit is-active' : 'fp-pdf-search-hit';
+          mark.textContent = entry.text.slice(segStart, segEnd);
+          frag.appendChild(mark);
+          localPos = segEnd;
+        }
+        if (m.end <= entry.end) {
+          cursor++;
+        } else {
+          break;
+        }
+      }
+
+      if (localPos < entry.text.length) {
+        frag.appendChild(document.createTextNode(entry.text.slice(localPos)));
+      }
+      entry.span.textContent = '';
+      entry.span.appendChild(frag);
+      matchIdx = cursor;
+    }
   }
 
   async function renderPageSlot(slot: PageSlot, gen: number): Promise<void> {
@@ -395,6 +454,7 @@ export function createPdfRenderer(): PreviewRenderer {
     }
 
     cancelPageTasks(slot.pageNum);
+    const seq = ++slot.renderSeq;
 
     let page: PDFPageProxy;
     try {
@@ -402,9 +462,10 @@ export function createPdfRenderer(): PreviewRenderer {
     } catch {
       return;
     }
-    if (destroyed || gen !== loadGeneration || !pdfDoc) {
+    if (destroyed || gen !== loadGeneration || seq !== slot.renderSeq || !pdfDoc) {
       return;
     }
+    slot.pageProxy = page;
 
     const baseViewport = page.getViewport({ scale: 1.0 });
     pageSizeCache.set(slot.pageNum, {
@@ -425,6 +486,7 @@ export function createPdfRenderer(): PreviewRenderer {
     slot.boxEl.style.height = `${cssHeight}px`;
 
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // 离屏双缓冲：新画布完成渲染后再替换旧画布，避免缩放闪烁或取消后白屏锁死
     const canvas = document.createElement('canvas');
     canvas.className = 'fp-pdf-page-canvas';
     canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
@@ -433,12 +495,11 @@ export function createPdfRenderer(): PreviewRenderer {
     canvas.style.height = `${cssHeight}px`;
 
     const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    slot.canvasWrapEl.innerHTML = '';
-    slot.canvasWrapEl.appendChild(canvas);
-    slot.textLayerEl.innerHTML = '';
-    slot.textLayerEl.style.setProperty('--scale-factor', String(viewport.scale));
+    if (!ctx) {
+      canvas.width = 0;
+      canvas.height = 0;
+      return;
+    }
 
     const renderTask = page.render({
       canvasContext: ctx,
@@ -451,6 +512,8 @@ export function createPdfRenderer(): PreviewRenderer {
     try {
       await renderTask.promise;
     } catch (err) {
+      canvas.width = 0;
+      canvas.height = 0;
       const name = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
       if (name === 'RenderingCancelledException') {
         return;
@@ -463,16 +526,28 @@ export function createPdfRenderer(): PreviewRenderer {
       }
     }
 
-    if (destroyed || gen !== loadGeneration) {
+    if (destroyed || gen !== loadGeneration || seq !== slot.renderSeq) {
+      canvas.width = 0;
+      canvas.height = 0;
       return;
     }
 
+    const oldCanvases = slot.canvasWrapEl.querySelectorAll('canvas');
+    oldCanvases.forEach((oldCanvas) => {
+      oldCanvas.width = 0;
+      oldCanvas.height = 0;
+      oldCanvas.remove();
+    });
+    slot.canvasWrapEl.innerHTML = '';
+    slot.canvasWrapEl.appendChild(canvas);
     slot.renderedScale = effectiveScale;
 
     // 渲染可选择/高亮文本层
     try {
       const textContent = await page.getTextContent();
-      if (destroyed || gen !== loadGeneration) return;
+      if (destroyed || gen !== loadGeneration || seq !== slot.renderSeq) return;
+      slot.textLayerEl.innerHTML = '';
+      slot.textLayerEl.style.setProperty('--scale-factor', String(viewport.scale));
       const textTask = renderTextLayer({
         textContentSource: textContent,
         container: slot.textLayerEl,
@@ -480,10 +555,14 @@ export function createPdfRenderer(): PreviewRenderer {
         textDivs: [],
       });
       activeTextTasks.set(slot.pageNum, textTask);
-      await textTask.promise;
-      if (activeTextTasks.get(slot.pageNum) === textTask) {
-        activeTextTasks.delete(slot.pageNum);
+      try {
+        await textTask.promise;
+      } finally {
+        if (activeTextTasks.get(slot.pageNum) === textTask) {
+          activeTextTasks.delete(slot.pageNum);
+        }
       }
+      if (destroyed || gen !== loadGeneration || seq !== slot.renderSeq) return;
       applyHighlightsToPage(slot.pageNum);
     } catch {
       // 取消或文本层异常不影响主画布预览
@@ -513,14 +592,29 @@ export function createPdfRenderer(): PreviewRenderer {
   }
 
   async function renderThumbnail(slot: ThumbSlot, gen: number): Promise<void> {
-    if (destroyed || gen !== loadGeneration || !pdfDoc || slot.rendered || thumbRenderSet.has(slot.pageNum)) {
+    if (
+      destroyed ||
+      gen !== loadGeneration ||
+      !pdfDoc ||
+      slot.rendered ||
+      thumbRenderSet.has(slot.pageNum) ||
+      !visibleThumbSet.has(slot.pageNum)
+    ) {
       return;
     }
     thumbRenderSet.add(slot.pageNum);
 
+    let canvas: HTMLCanvasElement | null = null;
     try {
       const page = await pdfDoc.getPage(slot.pageNum);
-      if (destroyed || gen !== loadGeneration || !thumbnailsVisible) return;
+      if (
+        destroyed ||
+        gen !== loadGeneration ||
+        !thumbnailsVisible ||
+        !visibleThumbSet.has(slot.pageNum)
+      ) {
+        return;
+      }
 
       const baseViewport = page.getViewport({ scale: 1.0 });
       const targetWidth = 112;
@@ -528,7 +622,7 @@ export function createPdfRenderer(): PreviewRenderer {
       const viewport = page.getViewport({ scale });
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
 
-      const canvas = document.createElement('canvas');
+      canvas = document.createElement('canvas');
       canvas.className = 'fp-pdf-thumb-canvas';
       canvas.width = Math.max(1, Math.floor(viewport.width * dpr));
       canvas.height = Math.max(1, Math.floor(viewport.height * dpr));
@@ -536,7 +630,11 @@ export function createPdfRenderer(): PreviewRenderer {
       canvas.style.height = `${Math.round(viewport.height)}px`;
 
       const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      if (!ctx) {
+        canvas.width = 0;
+        canvas.height = 0;
+        return;
+      }
 
       const task = page.render({
         canvasContext: ctx,
@@ -544,18 +642,40 @@ export function createPdfRenderer(): PreviewRenderer {
         transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : undefined,
         background: 'rgb(255,255,255)',
       });
-      await task.promise;
+      activeThumbTasks.set(slot.pageNum, task);
+      try {
+        await task.promise;
+      } finally {
+        if (activeThumbTasks.get(slot.pageNum) === task) {
+          activeThumbTasks.delete(slot.pageNum);
+        }
+      }
 
-      if (destroyed || gen !== loadGeneration || !thumbnailsVisible) {
+      if (
+        destroyed ||
+        gen !== loadGeneration ||
+        !thumbnailsVisible ||
+        !visibleThumbSet.has(slot.pageNum)
+      ) {
         canvas.width = 0;
         canvas.height = 0;
         return;
       }
 
+      const oldCanvases = slot.previewEl.querySelectorAll('canvas');
+      oldCanvases.forEach((oldCanvas) => {
+        oldCanvas.width = 0;
+        oldCanvas.height = 0;
+        oldCanvas.remove();
+      });
       slot.previewEl.innerHTML = '';
       slot.previewEl.appendChild(canvas);
       slot.rendered = true;
     } catch {
+      if (canvas) {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
       // ignore thumbnail cancellation/errors
     } finally {
       thumbRenderSet.delete(slot.pageNum);
@@ -563,14 +683,17 @@ export function createPdfRenderer(): PreviewRenderer {
   }
 
   function releaseThumbnail(slot: ThumbSlot): void {
-    if (!slot.rendered) return;
+    visibleThumbSet.delete(slot.pageNum);
+    cancelThumbnailTask(slot.pageNum);
     const canvases = slot.previewEl.querySelectorAll('canvas');
     canvases.forEach((canvas) => {
       canvas.width = 0;
       canvas.height = 0;
       canvas.remove();
     });
-    slot.previewEl.innerHTML = '';
+    if (slot.rendered || slot.previewEl.childElementCount > 0) {
+      slot.previewEl.innerHTML = '';
+    }
     slot.rendered = false;
   }
 
@@ -614,12 +737,14 @@ export function createPdfRenderer(): PreviewRenderer {
     if (typeof IntersectionObserver !== 'undefined') {
       thumbObserver = new IntersectionObserver(
         (entries) => {
+          if (destroyed || gen !== loadGeneration) return;
           for (const entry of entries) {
             const target = entry.target as HTMLElement;
             const pageNum = Number(target.dataset.page ?? '0');
             const slot = thumbSlots.get(pageNum);
             if (!slot) continue;
             if (entry.isIntersecting) {
+              visibleThumbSet.add(pageNum);
               void renderThumbnail(slot, gen);
             } else {
               releaseThumbnail(slot);
@@ -633,6 +758,7 @@ export function createPdfRenderer(): PreviewRenderer {
       }
     } else {
       for (const slot of slots.slice(0, 12)) {
+        visibleThumbSet.add(slot.pageNum);
         void renderThumbnail(slot, gen);
       }
     }
@@ -667,6 +793,8 @@ export function createPdfRenderer(): PreviewRenderer {
       textLayerEl,
       badgeEl,
       renderedScale: null,
+      renderSeq: 0,
+      pageProxy: null,
     };
   }
 
@@ -705,7 +833,7 @@ export function createPdfRenderer(): PreviewRenderer {
     }
   }
 
-  function renderCanvasStage(): void {
+  function renderCanvasStage(options?: { skipInitialRender?: boolean }): void {
     if (destroyed || !stageEl || !scrollEl || !pdfDoc) return;
 
     disposeStage();
@@ -730,7 +858,9 @@ export function createPdfRenderer(): PreviewRenderer {
       pageSlots.set(pageToShow, slot);
       stageEl.appendChild(slot.boxEl);
       visiblePageSet.add(pageToShow);
-      void renderPageSlot(slot, gen);
+      if (!options?.skipInitialRender) {
+        void renderPageSlot(slot, gen);
+      }
     } else {
       const frag = document.createDocumentFragment();
       for (let p = 1; p <= totalPages; p++) {
@@ -788,62 +918,41 @@ export function createPdfRenderer(): PreviewRenderer {
   async function openPdfWithFallback(
     mountInfo: PdfMountInfo | null,
     buffer: ArrayBuffer | null,
+    gen: number,
   ): Promise<PDFDocumentProxy> {
-    let workerDisabledFlag = false;
-
-    const buildParams = (disableWorker: boolean): PdfInitParameters => {
-      const base: PdfInitParameters & { disableWorker?: boolean } = mountInfo?.url
+    const params: PdfInitParameters = mountInfo?.url
+      ? {
+          url: mountInfo.url,
+          rangeChunkSize: RANGE_CHUNK_SIZE,
+          disableAutoFetch: true,
+          disableStream: false,
+          // 禁用 PDF.js 中的 Function/eval 字形解析路径，缓解 CVE-2024-4367（GHSA-wgrm-67xf-hhpq）
+          isEvalSupported: false,
+        }
+      : buffer
         ? {
-            url: mountInfo.url,
-            rangeChunkSize: RANGE_CHUNK_SIZE,
-            disableAutoFetch: true,
-            disableStream: false,
-            // 禁用 PDF.js 中的 Function/eval 字形解析路径，缓解 CVE-2024-4367（GHSA-wgrm-67xf-hhpq）
+            data: new Uint8Array(buffer.slice(0)),
             isEvalSupported: false,
           }
-        : buffer
-          ? {
-              data: new Uint8Array(buffer.slice(0)),
-              isEvalSupported: false,
-            }
-          : (() => {
-              throw new Error(tr('缺少 PDF 数据源或挂载 URL', 'Missing PDF data source or mount URL.'));
-            })();
+        : (() => {
+            throw new Error(tr('缺少 PDF 数据源或挂载 URL', 'Missing PDF data source or mount URL.'));
+          })();
 
-      if (disableWorker) {
-        base.disableWorker = true;
-      }
-      return base;
-    };
-
-    const runAttempt = async (disableWorker: boolean): Promise<PDFDocumentProxy> => {
-      const task = getDocument(buildParams(disableWorker));
-      loadingTask = task;
+    const task = getDocument(params);
+    loadingTask = task;
+    try {
       const doc = await task.promise;
       if (loadingTask === task) {
         loadingTask = null;
       }
       return doc;
-    };
-
-    try {
-      return await runAttempt(false);
     } catch (err) {
-      const workerUtil = (
-        pdfjsLib as unknown as { PDFWorkerUtil?: { isWorkerDisabled?: boolean } }
-      ).PDFWorkerUtil;
-      workerDisabledFlag = Boolean(workerUtil?.isWorkerDisabled);
-
-      if (!workerDisabledFlag && !isNonWorkerFatalError(err)) {
-        console.warn('[pdfRenderer] PDF Worker 加载失败，回退主线程模式重试:', err);
-        if (workerUtil) {
-          workerUtil.isWorkerDisabled = true;
-        }
-        try {
-          return await runAttempt(true);
-        } catch (retryErr) {
-          throw formatPdfLoadError(retryErr);
-        }
+      if (loadingTask === task) {
+        loadingTask = null;
+      }
+      void task.destroy().catch(() => {});
+      if (destroyed || gen !== loadGeneration) {
+        throw err;
       }
       throw formatPdfLoadError(err);
     }
@@ -852,6 +961,8 @@ export function createPdfRenderer(): PreviewRenderer {
   async function openCurrentSource(): Promise<void> {
     if (destroyed || !stageEl || !scrollEl) return;
     const gen = ++loadGeneration;
+    searchSeq += 1;
+    focusSeq += 1;
 
     await disposeDocument();
     if (destroyed || gen !== loadGeneration) return;
@@ -869,7 +980,7 @@ export function createPdfRenderer(): PreviewRenderer {
       throw new Error(tr('PDF 文件为空（0 字节），无法渲染', 'PDF file is empty (0 bytes) and cannot be rendered.'));
     }
 
-    const doc = await openPdfWithFallback(currentMountInfo, currentBuffer);
+    const doc = await openPdfWithFallback(currentMountInfo, currentBuffer, gen);
     if (destroyed || gen !== loadGeneration) {
       await doc.destroy();
       return;
@@ -954,6 +1065,8 @@ export function createPdfRenderer(): PreviewRenderer {
 
   async function focusMatch(index: number): Promise<void> {
     if (destroyed || index < 0 || index >= searchMatches.length) return;
+    const currentFocusSeq = ++focusSeq;
+    const gen = loadGeneration;
     const match = searchMatches[index];
     const prevPageNum = currentPage;
     const isFarJump = Math.abs(match.page - prevPageNum) > FAR_PAGE_DISTANCE;
@@ -961,10 +1074,12 @@ export function createPdfRenderer(): PreviewRenderer {
     currentPage = match.page;
 
     if (layoutMode === 'slide') {
-      renderCanvasStage();
-      if (scrollEl) {
-        scrollEl.scrollTop = 0;
-        scrollEl.scrollLeft = 0;
+      if (match.page !== prevPageNum || !pageSlots.has(match.page)) {
+        renderCanvasStage({ skipInitialRender: true });
+        if (scrollEl) {
+          scrollEl.scrollTop = 0;
+          scrollEl.scrollLeft = 0;
+        }
       }
     } else {
       const slot = pageSlots.get(match.page);
@@ -975,7 +1090,8 @@ export function createPdfRenderer(): PreviewRenderer {
     }
     const targetSlot = pageSlots.get(match.page);
     if (targetSlot) {
-      await renderPageSlot(targetSlot, loadGeneration);
+      await renderPageSlot(targetSlot, gen);
+      if (destroyed || gen !== loadGeneration || currentFocusSeq !== focusSeq) return;
       applyHighlightsToPage(match.page);
       const activeMark = targetSlot.textLayerEl.querySelector('mark.fp-pdf-search-hit.is-active');
       if (activeMark) {
@@ -993,6 +1109,7 @@ export function createPdfRenderer(): PreviewRenderer {
 
   function handleKeyDown(e: KeyboardEvent): void {
     if (destroyed || totalPages <= 0) return;
+    if (!isRendererShortcutActive(rootEl)) return;
     if (e.defaultPrevented || e.isComposing) return;
     if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
     if (isEditableTarget(e.target)) return;
@@ -1006,8 +1123,41 @@ export function createPdfRenderer(): PreviewRenderer {
     }
   }
 
+  function cleanupMountedListeners(): void {
+    window.removeEventListener('keydown', handleKeyDown);
+    if (scrollEl && wheelPager) {
+      scrollEl.removeEventListener('wheel', wheelPager.handleWheel);
+    }
+    wheelPager?.destroy();
+    wheelPager = null;
+
+    detachDragPannerEvents?.();
+    detachDragPannerEvents = null;
+    dragPanner?.destroy();
+    dragPanner = null;
+
+    stopLocaleSync?.();
+    stopLocaleSync = null;
+
+    if (resizeTimer !== null) {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = null;
+    }
+    if (scrollSyncRaf !== null) {
+      window.cancelAnimationFrame(scrollSyncRaf);
+      scrollSyncRaf = null;
+    }
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+  }
+
   return {
     mount(container: HTMLElement): void {
+      cleanupMountedListeners();
+      disposeStage();
+      disposeThumbnails();
       if (destroyed) {
         destroyed = false;
       }
@@ -1098,10 +1248,9 @@ export function createPdfRenderer(): PreviewRenderer {
           );
         },
       });
-      scrollEl.addEventListener('mousedown', dragPanner.handleMouseDown);
-      scrollEl.addEventListener('mousemove', dragPanner.handleHoverMove, { passive: true });
-      scrollEl.addEventListener('mouseleave', dragPanner.handleMouseLeave);
-      scrollEl.addEventListener('click', dragPanner.handleClickCapture, true);
+      detachDragPannerEvents = attachDragPannerEvents(scrollEl, dragPanner, {
+        detectTextHover: true,
+      });
 
       scrollEl.appendChild(stageEl);
       bodyEl.append(thumbsPanelEl, scrollEl);
@@ -1226,6 +1375,8 @@ export function createPdfRenderer(): PreviewRenderer {
     },
 
     async search(query: string): Promise<{ total: number; current: number }> {
+      const currentSearchSeq = ++searchSeq;
+      focusSeq += 1;
       const trimmed = query.trim();
       searchQuery = trimmed;
       searchMatches = [];
@@ -1244,10 +1395,13 @@ export function createPdfRenderer(): PreviewRenderer {
       const found: PdfSearchMatch[] = [];
 
       for (let p = 1; p <= totalPages; p++) {
-        if (destroyed || gen !== loadGeneration) {
+        if (destroyed || gen !== loadGeneration || currentSearchSeq !== searchSeq) {
           return { total: 0, current: 0 };
         }
         const text = await extractPageSearchText(p);
+        if (destroyed || gen !== loadGeneration || currentSearchSeq !== searchSeq) {
+          return { total: 0, current: 0 };
+        }
         const lower = text.toLowerCase();
         let pos = 0;
         let inPageIdx = 0;
@@ -1259,7 +1413,7 @@ export function createPdfRenderer(): PreviewRenderer {
         }
       }
 
-      if (destroyed || gen !== loadGeneration) {
+      if (destroyed || gen !== loadGeneration || currentSearchSeq !== searchSeq) {
         return { total: 0, current: 0 };
       }
 
@@ -1274,19 +1428,22 @@ export function createPdfRenderer(): PreviewRenderer {
 
       activeMatchIndex = 0;
       await focusMatch(0);
+      if (destroyed || gen !== loadGeneration || currentSearchSeq !== searchSeq) {
+        return { total: 0, current: 0 };
+      }
       return { total: searchMatches.length, current: 1 };
     },
 
     nextMatch(): void {
       if (searchMatches.length === 0) return;
       activeMatchIndex = (activeMatchIndex + 1) % searchMatches.length;
-      void focusMatch(activeMatchIndex);
+      void focusMatch(activeMatchIndex).catch(() => {});
     },
 
     prevMatch(): void {
       if (searchMatches.length === 0) return;
       activeMatchIndex = (activeMatchIndex - 1 + searchMatches.length) % searchMatches.length;
-      void focusMatch(activeMatchIndex);
+      void focusMatch(activeMatchIndex).catch(() => {});
     },
 
     onStateChange(cb: (info: PreviewStateInfo) => void): void {
@@ -1296,37 +1453,10 @@ export function createPdfRenderer(): PreviewRenderer {
     destroy(): void {
       destroyed = true;
       loadGeneration++;
+      searchSeq++;
+      focusSeq++;
 
-      window.removeEventListener('keydown', handleKeyDown);
-      if (scrollEl && wheelPager) {
-        scrollEl.removeEventListener('wheel', wheelPager.handleWheel);
-      }
-      wheelPager?.destroy();
-      wheelPager = null;
-
-      if (scrollEl && dragPanner) {
-        scrollEl.removeEventListener('mousedown', dragPanner.handleMouseDown);
-        scrollEl.removeEventListener('mousemove', dragPanner.handleHoverMove);
-        scrollEl.removeEventListener('mouseleave', dragPanner.handleMouseLeave);
-        scrollEl.removeEventListener('click', dragPanner.handleClickCapture, true);
-      }
-      dragPanner?.destroy();
-      dragPanner = null;
-      stopLocaleSync?.();
-      stopLocaleSync = null;
-
-      if (resizeTimer !== null) {
-        window.clearTimeout(resizeTimer);
-        resizeTimer = null;
-      }
-      if (scrollSyncRaf !== null) {
-        window.cancelAnimationFrame(scrollSyncRaf);
-        scrollSyncRaf = null;
-      }
-      if (resizeObserver) {
-        resizeObserver.disconnect();
-        resizeObserver = null;
-      }
+      cleanupMountedListeners();
 
       void disposeDocument();
 

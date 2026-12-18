@@ -41,14 +41,24 @@ export function isImeComposing(event: KeyboardEvent): boolean {
   return event.isComposing || event.keyCode === 229;
 }
 
+export interface ToolbarRovingFocusController {
+  (): void;
+  sync: () => void;
+  destroy: () => void;
+}
+
 /**
  * 为工具栏启用键盘漫游焦点（仅当浏览器不支持原生 focusgroup 时激活，且不拦截输入框内的方向键）。
  */
-export function attachToolbarRovingFocus(toolbarEl: HTMLElement): () => void {
+export function attachToolbarRovingFocus(toolbarEl: HTMLElement): ToolbarRovingFocusController {
   toolbarEl.setAttribute('focusgroup', 'toolbar wrap');
   if (typeof HTMLElement !== 'undefined' && 'focusGroup' in HTMLElement.prototype) {
-    return () => {};
+    const noop = () => {};
+    return Object.assign(noop, { sync: noop, destroy: noop });
   }
+
+  const getAllItems = (): HTMLElement[] =>
+    Array.from(toolbarEl.querySelectorAll<HTMLElement>('button, input'));
 
   const getItems = (): HTMLElement[] =>
     Array.from(
@@ -56,10 +66,14 @@ export function attachToolbarRovingFocus(toolbarEl: HTMLElement): () => void {
     ).filter((el) => el.offsetParent !== null && !el.closest('[hidden]'));
 
   const syncTabStops = (activeEl?: HTMLElement) => {
+    const allItems = getAllItems();
     const items = getItems();
     if (items.length === 0) return;
-    const chosen = activeEl && items.includes(activeEl) ? activeEl : items.find((el) => el.tabIndex === 0) ?? items[0];
-    for (const item of items) {
+    const chosen =
+      activeEl && items.includes(activeEl)
+        ? activeEl
+        : items.find((el) => el.tabIndex === 0) ?? items[0];
+    for (const item of allItems) {
       item.tabIndex = item === chosen ? 0 : -1;
     }
   };
@@ -111,10 +125,15 @@ export function attachToolbarRovingFocus(toolbarEl: HTMLElement): () => void {
   toolbarEl.addEventListener('focusin', onFocusIn);
   toolbarEl.addEventListener('keydown', onKeyDown);
 
-  return () => {
+  const destroy = () => {
     toolbarEl.removeEventListener('focusin', onFocusIn);
     toolbarEl.removeEventListener('keydown', onKeyDown);
   };
+
+  return Object.assign(destroy, {
+    sync: () => syncTabStops(),
+    destroy,
+  });
 }
 
 /**

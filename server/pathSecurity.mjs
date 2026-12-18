@@ -2,6 +2,13 @@ import { realpathSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { basename, extname, join, posix, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  LEGACY_BINARY_FORMATS,
+  SUPPORTED_FORMATS,
+  normalizePathKey,
+} from './formats.mjs';
+
+export { LEGACY_BINARY_FORMATS, SUPPORTED_FORMATS };
 
 /**
  * 携带 HTTP 状态码与可选错误码的业务异常。
@@ -20,53 +27,50 @@ export class HttpError extends Error {
   }
 }
 
-const SUPPORTED_FORMATS = new Map([
-  ['.pptx', 'ppt'],
-  ['.docx', 'word'],
-  ['.xlsx', 'excel'],
-  ['.xls', 'excel'],
-  ['.csv', 'excel'],
-  ['.tsv', 'excel'],
-  ['.pdf', 'pdf'],
-  ['.mp4', 'mp4'],
-  ['.webm', 'mp4'],
-  ['.mp3', 'audio'],
-  ['.wav', 'audio'],
-  ['.m4a', 'audio'],
-  ['.ogg', 'audio'],
-  ['.flac', 'audio'],
-  ['.jpg', 'image'],
-  ['.jpeg', 'image'],
-  ['.png', 'image'],
-  ['.webp', 'image'],
-  ['.gif', 'image'],
-  ['.svg', 'image'],
-  ['.bmp', 'image'],
-  ['.ico', 'image'],
-  ['.avif', 'image'],
-  ['.html', 'html'],
-  ['.htm', 'html'],
-]);
+const WINDOWS_EXTENDED_LOCAL_RE = /^(?:\\\\\?\\|\/\/\?\/)([a-zA-Z]:[\\/].*)$/;
+const WINDOWS_UNC_OR_DEVICE_RE = /^(?:\\\\|\/\/)/;
+const POSIX_SENSITIVE_SYSTEM_ROOTS = ['/etc', '/proc', '/sys'];
 
-const LEGACY_BINARY_FORMATS = new Map([
-  [
-    '.ppt',
-    {
-      code: 'UNSUPPORTED_LEGACY_PPT',
-      message: '暂不支持旧版二进制 .ppt 格式，请在 PowerPoint 或 WPS 中将其另存为 .pptx 后再预览。',
-    },
-  ],
-  [
-    '.doc',
-    {
-      code: 'UNSUPPORTED_LEGACY_DOC',
-      message: '暂不支持旧版二进制 .doc 格式，请在 Word 或 WPS 中将其另存为 .docx 后再预览。',
-    },
-  ],
-]);
+/**
+ * 规范化剥离合法的 Windows 本地扩展长路径前缀（例如 `\\?\C:\foo` -> `C:\foo`）。
+ * 不会剥离 `\\?\UNC\...` 或设备路径。
+ * @param {string} input
+ * @returns {string}
+ */
+export function stripExtendedLocalPrefix(input) {
+  if (typeof input !== 'string') return input;
+  const match = WINDOWS_EXTENDED_LOCAL_RE.exec(input);
+  return match ? match[1] : input;
+}
+
+/**
+ * 判断路径是否为 Windows UNC 网络路径或设备命名空间路径（如 `\\host\share`、`//host/share`、`\\?\UNC\...`）。
+ * 调用前会先识别合法的 `\\?\C:\...` 本地长路径前缀并放行。
+ * @param {string} input
+ * @returns {boolean}
+ */
+export function isUncPath(input) {
+  if (typeof input !== 'string') return false;
+  const stripped = stripExtendedLocalPrefix(input);
+  return WINDOWS_UNC_OR_DEVICE_RE.test(stripped);
+}
+
+/**
+ * 判断规范化后的本地路径是否为明确的绝对路径（拒绝相对路径与缺少盘符的 Windows 驱动器相对路径）。
+ * @param {string} localPath
+ * @param {NodeJS.Platform} [platform]
+ * @returns {boolean}
+ */
+function isAbsoluteLocalPath(localPath, platform = process.platform) {
+  if (platform === 'win32') {
+    return /^[a-zA-Z]:[\\/]/.test(localPath);
+  }
+  return posix.isAbsolute(localPath);
+}
 
 /**
  * 将原始输入路径（Windows 绝对路径、file:// URI、~/ 路径等）解析为规范化本地绝对路径。
+ * 拒绝 UNC 网络路径、非绝对相对路径与空字节，并剥离合法的 `\\?\C:\...` 扩展前缀。
  * @param {unknown} rawInput
  * @returns {string}
  */
@@ -87,8 +91,19 @@ export function parseInputPath(rawInput) {
   let localPath = trimmed;
 
   if (/^file:\/\//i.test(trimmed)) {
+    let parsedUrl;
     try {
-      localPath = fileURLToPath(trimmed);
+      parsedUrl = new URL(trimmed);
+    } catch {
+      throw new HttpError(400, '无效的 file:// 文件路径 URI', 'INVALID_FILE_URI');
+    }
+
+    if (parsedUrl.hostname && parsedUrl.hostname.toLowerCase() !== 'localhost') {
+      throw new HttpError(400, '不允许访问远程 UNC 网络文件路径', 'UNC_PATH_NOT_ALLOWED');
+    }
+
+    try {
+      localPath = fileURLToPath(parsedUrl);
     } catch {
       throw new HttpError(400, '无效的 file:// 文件路径 URI', 'INVALID_FILE_URI');
     }
@@ -100,7 +115,17 @@ export function parseInputPath(rawInput) {
     throw new HttpError(400, '文件路径包含非法空字节', 'NULL_BYTE_PATH');
   }
 
-  return resolve(localPath);
+  localPath = stripExtendedLocalPrefix(localPath);
+
+  if (isUncPath(localPath)) {
+    throw new HttpError(400, '不允许访问网络 UNC 路径或设备路径', 'UNC_PATH_NOT_ALLOWED');
+  }
+
+  if (!isAbsoluteLocalPath(localPath)) {
+    throw new HttpError(400, '文件路径必须为绝对路径', 'RELATIVE_PATH_NOT_ALLOWED');
+  }
+
+  return stripExtendedLocalPrefix(resolve(localPath));
 }
 
 /**
@@ -131,7 +156,7 @@ export function isForbiddenSystemPath(targetPath) {
 }
 
 /**
- * 判断 targetPath 是否位于 rootPath 之内（支持 Windows 大小写不敏感与盘符根目录如 D:\）。
+ * 判断 targetPath 是否位于 rootPath 之内（支持 Windows 大小写不敏感、扩展长路径前缀与盘符根目录如 D:\）。
  * @param {string} targetPath
  * @param {string} rootPath
  * @param {NodeJS.Platform} [platform]
@@ -139,32 +164,81 @@ export function isForbiddenSystemPath(targetPath) {
  */
 export function isPathWithinRoot(targetPath, rootPath, platform = process.platform) {
   const pathApi = platform === 'win32' ? win32 : posix;
-  let target = pathApi.resolve(targetPath);
-  let root = pathApi.resolve(rootPath);
+  let target = pathApi.resolve(stripExtendedLocalPrefix(targetPath));
+  let root = pathApi.resolve(stripExtendedLocalPrefix(rootPath));
 
-  if (platform === 'win32') {
-    target = target.toLowerCase();
-    root = root.toLowerCase();
-  }
+  target = normalizePathKey(target, platform);
+  root = normalizePathKey(root, platform);
 
   const prefix = root.endsWith(pathApi.sep) ? root : `${root}${pathApi.sep}`;
   return target === root || target.startsWith(prefix);
 }
 
 /**
+ * 判断路径是否为不应作为工作区白名单或扫描根的文件系统根目录或敏感 OS 系统目录。
+ * @param {string} targetPath
+ * @param {NodeJS.Platform} [platform]
+ * @returns {boolean}
+ */
+export function isDisallowedRootPath(targetPath, platform = process.platform) {
+  if (!targetPath || typeof targetPath !== 'string') return true;
+  if (isUncPath(targetPath)) return true;
+
+  const pathApi = platform === 'win32' ? win32 : posix;
+  const resolved = pathApi.resolve(stripExtendedLocalPrefix(targetPath));
+
+  // 拒绝盘符根（如 C:\）或 POSIX 根目录（/）
+  if (pathApi.parse(resolved).root === resolved) {
+    return true;
+  }
+
+  if (platform === 'win32') {
+    const winRoots = new Set(['C:\\Windows']);
+    if (process.env.SystemRoot) winRoots.add(process.env.SystemRoot);
+    if (process.env.WINDIR) winRoots.add(process.env.WINDIR);
+    for (const sysRoot of winRoots) {
+      if (isPathWithinRoot(resolved, sysRoot, 'win32')) {
+        return true;
+      }
+    }
+  } else {
+    for (const sysRoot of POSIX_SENSITIVE_SYSTEM_ROOTS) {
+      if (isPathWithinRoot(resolved, sysRoot, platform)) {
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+/**
  * 去重并追加根目录（若目录存在则同时包含 realpathSync 结果）。
  * @param {Set<string>} set
  * @param {string | null | undefined} candidate
+ * @param {{ rejectDisallowedRoot?: boolean }} [options]
  */
-function addRootCandidate(set, candidate) {
+function addRootCandidate(set, candidate, { rejectDisallowedRoot = true } = {}) {
   if (!candidate || typeof candidate !== 'string') return;
   const parsed = parseWorkspaceRoot(candidate);
   if (!parsed) return;
-  set.add(parsed);
+  if (isForbiddenSystemPath(parsed)) return;
+  if (rejectDisallowedRoot && isDisallowedRootPath(parsed)) return;
+
+  let real = null;
   try {
-    set.add(realpathSync(parsed));
+    real = stripExtendedLocalPrefix(realpathSync(parsed));
   } catch {
     // 根目录可能尚未创建或不可访问，保留解析后的绝对路径即可
+  }
+
+  if (real) {
+    if (isForbiddenSystemPath(real)) return;
+    if (rejectDisallowedRoot && isDisallowedRootPath(real)) return;
+    set.add(parsed);
+    set.add(real);
+  } else {
+    set.add(parsed);
   }
 }
 
@@ -183,19 +257,21 @@ export function resolveRootSets(workspaceUris = [], extraAllowedRoots = []) {
       : [];
 
   for (const uri of uriList) {
-    addRootCandidate(workspaceSet, uri);
+    addRootCandidate(workspaceSet, uri, { rejectDisallowedRoot: true });
   }
-  addRootCandidate(workspaceSet, process.env.WORKSPACE_ROOT);
+  addRootCandidate(workspaceSet, process.env.WORKSPACE_ROOT, { rejectDisallowedRoot: true });
 
   const allowedSet = new Set(workspaceSet);
-  addRootCandidate(allowedSet, homedir());
-  addRootCandidate(allowedSet, tmpdir());
-  addRootCandidate(allowedSet, process.cwd());
-  addRootCandidate(allowedSet, process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR);
+  addRootCandidate(allowedSet, homedir(), { rejectDisallowedRoot: false });
+  addRootCandidate(allowedSet, tmpdir(), { rejectDisallowedRoot: false });
+  addRootCandidate(allowedSet, process.cwd(), { rejectDisallowedRoot: false });
+  addRootCandidate(allowedSet, process.env.ANTIGRAVITY_EXECUTABLE_DATA_DIR, {
+    rejectDisallowedRoot: false,
+  });
 
   if (Array.isArray(extraAllowedRoots)) {
     for (const root of extraAllowedRoots) {
-      addRootCandidate(allowedSet, root);
+      addRootCandidate(allowedSet, root, { rejectDisallowedRoot: false });
     }
   }
 
@@ -293,7 +369,7 @@ export function validateFilePath(rawFile, options = {}) {
 
   const { workspaceRoots, allowedRoots } = resolveRootSets(workspaceUris, extraAllowedRoots);
   const effectiveAllowedRoots = Array.isArray(allowedRootsOverride)
-    ? allowedRootsOverride.map((r) => resolve(r))
+    ? allowedRootsOverride.map((r) => resolve(stripExtendedLocalPrefix(r)))
     : allowedRoots;
 
   if (!isWithinAnyRoot(resolved, effectiveAllowedRoots)) {
@@ -305,7 +381,7 @@ export function validateFilePath(rawFile, options = {}) {
 
   let realPath;
   try {
-    realPath = realpathSync(resolved);
+    realPath = stripExtendedLocalPrefix(realpathSync(resolved));
   } catch (err) {
     if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
       throw new HttpError(404, '目标文件不存在', 'FILE_NOT_FOUND');

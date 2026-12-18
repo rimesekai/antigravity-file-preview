@@ -22,6 +22,7 @@ import { createAudioRenderer } from './renderers/audioRenderer';
 import { createImageRenderer } from './renderers/imageRenderer';
 import {
   SidecarApiError,
+  isAbortError,
   listWorkspaceFiles,
   mountAudioFile,
   mountHtmlFile,
@@ -40,7 +41,6 @@ import {
 } from './services/liquidGlass';
 import {
   cycleThemePreference,
-  getThemePreference,
   startThemeSync,
   subscribeAppearanceChanges,
   subscribeWorkspaceChanges,
@@ -53,18 +53,71 @@ import { copyTextToClipboard } from './utils/clipboard';
 import { inferFallbackFileStat } from './utils/fileMeta';
 import { createIcon } from './utils/icons';
 import {
-  cycleLocalePreference,
-  getLocalePreference,
+  getCurrentLocale,
   onLocaleChange,
   syncDocumentLang,
   tr,
+  translateApiErrorMessage,
 } from './utils/i18n';
 
 type ActiveSource =
   | { type: 'disk'; path: string; stat: FileStatInfo }
   | { type: 'local'; name: string; ext: string; kind: PreviewKind; size: number };
 
+interface ActiveErrorState {
+  title: string;
+  message: string;
+  code?: string;
+  retryPath?: string;
+  resolveTitle?: () => string;
+  resolveMessage?: () => string;
+}
+
 const AUTO_REFRESH_INTERVAL_MS = 2500;
+
+function normalizePathForCompare(rawPath: string): string {
+  const trimmed = rawPath.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^[a-zA-Z]:\//.test(trimmed) || trimmed.startsWith('//')) {
+    return trimmed.toLowerCase();
+  }
+  return trimmed;
+}
+
+function isSameDiskPath(a: string, b: string): boolean {
+  return normalizePathForCompare(a) === normalizePathForCompare(b);
+}
+
+function resolveApiErrorTitle(status?: number): string {
+  if (status === 415) return tr('暂不支持的文件格式', 'Unsupported file format');
+  if (status === 404) return tr('未找到目标文件', 'File not found');
+  if (status === 403) return tr('无法访问该路径', 'Access denied');
+  return tr('文档加载失败', 'Failed to load document');
+}
+
+function resolveApiErrorMessage(code: string, status: number, fallbackMessage: string): string {
+  if (code === 'NETWORK_ERROR') {
+    return tr(
+      '无法连接到 Sidecar 预览服务，请确认插件服务正常运行。',
+      'Cannot connect to the Sidecar preview service. Please ensure the plugin server is running.',
+    );
+  }
+  if (code === 'REQUEST_TIMEOUT') {
+    return tr(
+      '请求 Sidecar 预览服务超时，请稍后重试。',
+      'Request to the Sidecar preview service timed out. Please try again.',
+    );
+  }
+  if (code === 'INVALID_JSON') {
+    return tr('服务端返回了无法解析的响应数据。', 'The server returned an unparseable response.');
+  }
+  if (code === 'SIDECAR_OUTDATED') {
+    return tr(
+      '后台服务尚未加载新接口，请重启 Antigravity 后再试。',
+      'Backend service has not loaded the new endpoint yet. Please restart Antigravity.',
+    );
+  }
+  return translateApiErrorMessage(code, status, fallbackMessage) || fallbackMessage;
+}
 
 function classifyDroppedFile(fileName: string): {
   kind: PreviewKind | null;
@@ -271,12 +324,26 @@ function bootstrap(): void {
   let activeRenderer: PreviewRenderer | null = null;
   let previewState: PreviewStateInfo | null = null;
   let isLoading = false;
-  let activeError: { title: string; message: string; code?: string; retryPath?: string } | null = null;
+  let activeError: ActiveErrorState | null = null;
+  let renderedErrorRef: ActiveErrorState | null = null;
+  let renderedErrorLocale: string | null = null;
   let autoRefreshEnabled = true;
   let isPollingStat = false;
   let loadRequestSeq = 0;
+  let activeLoadAbortController: AbortController | null = null;
+  let workspaceRequestSeq = 0;
+  let workspaceAbortController: AbortController | null = null;
   let toastTimer: number | null = null;
   let toastHideTimer: number | null = null;
+
+  function cancelActiveLoadRequest(): number {
+    loadRequestSeq += 1;
+    if (activeLoadAbortController) {
+      activeLoadAbortController.abort();
+      activeLoadAbortController = null;
+    }
+    return loadRequestSeq;
+  }
 
   /** 在预览区底部展示轻提示，2.6 秒后平滑淡出隐藏。 */
   function showToast(message: string, isError = false): void {
@@ -368,9 +435,6 @@ function bootstrap(): void {
     onOpenAppearance: (anchorEl) => {
       appearancePopover.toggle(anchorEl);
     },
-    onCycleLocale: () => {
-      cycleLocalePreference();
-    },
     onZoomChange: (zoom) => {
       activeRenderer?.setZoom?.(zoom);
     },
@@ -390,14 +454,25 @@ function bootstrap(): void {
       activeRenderer?.toggleThumbnails?.();
     },
     onSearch: async (query) => {
-      if (!activeRenderer?.search) return;
-      const result = await activeRenderer.search(query);
-      previewState = {
-        ...(previewState ?? { kind: currentSource?.type === 'disk' ? currentSource.stat.kind : 'ppt' }),
-        searchMatches: result.total,
-        activeMatch: result.current,
-      };
-      syncUi();
+      const targetRenderer = activeRenderer;
+      if (!targetRenderer?.search) return;
+      try {
+        const result = await targetRenderer.search(query);
+        if (activeRenderer !== targetRenderer) return;
+        previewState = {
+          ...(previewState ?? {
+            kind:
+              currentSource?.type === 'disk'
+                ? currentSource.stat.kind
+                : currentSource?.kind ?? 'ppt',
+          }),
+          searchMatches: result.total,
+          activeMatch: result.current,
+        };
+        syncUi();
+      } catch (err) {
+        console.error('[file-preview] 文档搜索失败:', err);
+      }
     },
     onNextMatch: () => {
       activeRenderer?.nextMatch?.();
@@ -468,11 +543,28 @@ function bootstrap(): void {
   });
 
   function renderErrorCard(): void {
-    errorCardHost.hidden = !activeError;
+    const currentLocale = getCurrentLocale();
     if (!activeError) {
-      errorCardHost.innerHTML = '';
+      errorCardHost.hidden = true;
+      if (renderedErrorRef !== null) {
+        errorCardHost.innerHTML = '';
+        renderedErrorRef = null;
+        renderedErrorLocale = null;
+      }
       return;
     }
+
+    errorCardHost.hidden = false;
+    if (renderedErrorRef === activeError && renderedErrorLocale === currentLocale) {
+      return;
+    }
+    renderedErrorRef = activeError;
+    renderedErrorLocale = currentLocale;
+
+    const resolvedTitle = activeError.resolveTitle ? activeError.resolveTitle() : activeError.title;
+    const resolvedMessage = activeError.resolveMessage
+      ? activeError.resolveMessage()
+      : activeError.message;
 
     errorCardHost.innerHTML = '';
     const card = document.createElement('div');
@@ -488,13 +580,13 @@ function bootstrap(): void {
 
     const titleEl = document.createElement('h2');
     titleEl.className = 'fp-error-title';
-    titleEl.textContent = activeError.title;
+    titleEl.textContent = resolvedTitle;
 
     headRow.append(iconWell, titleEl);
 
     const msgEl = document.createElement('p');
     msgEl.className = 'fp-error-message';
-    msgEl.textContent = activeError.message;
+    msgEl.textContent = resolvedMessage;
 
     card.append(headRow, msgEl);
 
@@ -513,6 +605,8 @@ function bootstrap(): void {
     backBtn.className = 'fp-btn fp-btn-primary';
     backBtn.textContent = tr('返回文件列表', 'Back to Files');
     backBtn.addEventListener('click', () => {
+      cancelActiveLoadRequest();
+      isLoading = false;
       selectionToolbar.hide();
       selectionToolbar.clearSentMark();
       destroyActiveRenderer();
@@ -629,8 +723,6 @@ function bootstrap(): void {
       hasError: Boolean(activeError),
       autoRefresh: autoRefreshEnabled,
       drawerOpen: showDrawer,
-      themePreference: getThemePreference(),
-      localePreference: getLocalePreference(),
     });
   }
 
@@ -745,10 +837,18 @@ function bootstrap(): void {
     message: string,
     code?: string,
     retryPath?: string,
+    resolvers?: { resolveTitle?: () => string; resolveMessage?: () => string },
   ): void {
     destroyActiveRenderer();
     isLoading = false;
-    activeError = { title, message, code, retryPath };
+    activeError = {
+      title,
+      message,
+      code,
+      retryPath,
+      resolveTitle: resolvers?.resolveTitle,
+      resolveMessage: resolvers?.resolveMessage,
+    };
     viewMode = 'preview';
     syncUi();
   }
@@ -757,39 +857,71 @@ function bootstrap(): void {
     targetFile?: string | null,
     explicitWorkspaceUris?: string[] | null,
   ): Promise<void> {
+    const reqId = ++workspaceRequestSeq;
+    if (workspaceAbortController) {
+      workspaceAbortController.abort();
+    }
+    const controller = new AbortController();
+    workspaceAbortController = controller;
+
     workspaceLoading = true;
     workspaceError = null;
     syncUi();
 
     try {
       const activeDiskPath =
-        (typeof targetFile === 'string' && targetFile.trim())
+        typeof targetFile === 'string' && targetFile.trim()
           ? targetFile.trim()
-          : (currentSource?.type === 'disk' ? currentSource.path : null);
-      workspaceFiles = await listWorkspaceFiles(activeDiskPath, explicitWorkspaceUris);
+          : currentSource?.type === 'disk'
+            ? currentSource.path
+            : null;
+      const files = await listWorkspaceFiles(
+        activeDiskPath,
+        explicitWorkspaceUris,
+        controller.signal,
+      );
+      if (reqId !== workspaceRequestSeq || controller.signal.aborted) {
+        return;
+      }
+      workspaceFiles = files;
     } catch (err) {
+      if (reqId !== workspaceRequestSeq || isAbortError(err)) {
+        return;
+      }
       workspaceError =
         err instanceof SidecarApiError
           ? err.userMessage
           : tr('扫描工作区文件失败，请稍后重试。', 'Failed to scan workspace files. Please try again.');
     } finally {
-      workspaceLoading = false;
-      syncUi();
+      if (workspaceAbortController === controller) {
+        workspaceAbortController = null;
+      }
+      if (reqId === workspaceRequestSeq) {
+        workspaceLoading = false;
+        syncUi();
+      }
     }
   }
 
   async function openDiskFile(
     rawPath: string,
-    options: { isRefresh?: boolean; isAutoRefresh?: boolean } = {},
+    options: { isRefresh?: boolean; isAutoRefresh?: boolean; prefetchedStat?: FileStatInfo } = {},
   ): Promise<void> {
-    const reqId = ++loadRequestSeq;
-    const isSameDiskFile =
-      currentSource?.type === 'disk' &&
-      (currentSource.path === rawPath || options.isRefresh || options.isAutoRefresh);
-    const preserved = isSameDiskFile && previewState ? { ...previewState } : null;
+    const reqId = cancelActiveLoadRequest();
+    const abortController = new AbortController();
+    activeLoadAbortController = abortController;
+    const { signal } = abortController;
+
+    const prevDiskSource = currentSource?.type === 'disk' ? currentSource : null;
+    const prevPreviewSnapshot = previewState ? { ...previewState } : null;
+    const preliminarySameDiskFile = Boolean(
+      prevDiskSource &&
+        (isSameDiskPath(prevDiskSource.path, rawPath) ||
+          options.isRefresh ||
+          options.isAutoRefresh),
+    );
     // 在 try 之前暂存已确认的磁盘文件元信息，避免后续渲染出错时丢失真实格式与 mtimeMs
-    let resolvedStat: FileStatInfo | null =
-      isSameDiskFile && currentSource?.type === 'disk' ? currentSource.stat : null;
+    let resolvedStat: FileStatInfo | null = preliminarySameDiskFile && prevDiskSource ? prevDiskSource.stat : null;
 
     if (!options.isAutoRefresh) {
       selectionToolbar.hide();
@@ -800,16 +932,21 @@ function bootstrap(): void {
       loadingTextEl.textContent = options.isRefresh
         ? tr('正在重新加载文档...', 'Reloading document...')
         : tr('正在读取并渲染文档...', 'Reading and rendering document...');
-      if (!isSameDiskFile) {
-        toolbar.resetSearch();
-      }
       syncUi();
     }
 
     try {
-      const stat = await statFile(rawPath);
-      if (reqId !== loadRequestSeq) return;
+      const stat = options.prefetchedStat ?? (await statFile(rawPath, signal));
+      if (reqId !== loadRequestSeq || signal.aborted) return;
       resolvedStat = stat;
+
+      const isSameDiskFile = Boolean(
+        preliminarySameDiskFile || (prevDiskSource && isSameDiskPath(prevDiskSource.path, stat.path)),
+      );
+      const preserved = isSameDiskFile ? prevPreviewSnapshot : null;
+      if (!isSameDiskFile && !options.isAutoRefresh) {
+        toolbar.resetSearch();
+      }
 
       const canReuseRenderer = Boolean(
         isSameDiskFile && activeRenderer && previewState?.kind === stat.kind,
@@ -817,10 +954,10 @@ function bootstrap(): void {
 
       if (stat.kind === 'html') {
         const [mountInfo, sourceText] = await Promise.all([
-          mountHtmlFile(stat.path),
-          readFileText(stat.path),
+          mountHtmlFile(stat.path, signal),
+          readFileText(stat.path, signal),
         ]);
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
 
         currentSource = { type: 'disk', path: stat.path, stat };
         const htmlMeta = {
@@ -833,13 +970,13 @@ function bootstrap(): void {
         } else {
           const renderer = mountRendererWithState('html', preserved);
           await renderer.loadHtml?.(mountInfo, sourceText, htmlMeta);
-          if (reqId !== loadRequestSeq) return;
+          if (reqId !== loadRequestSeq || signal.aborted) return;
           applyPreservedViewOptions(renderer, 'html', preserved);
         }
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
       } else if (stat.kind === 'pdf') {
-        const mountInfo = await mountPdfFile(stat.path);
-        if (reqId !== loadRequestSeq) return;
+        const mountInfo = await mountPdfFile(stat.path, signal);
+        if (reqId !== loadRequestSeq || signal.aborted) return;
 
         currentSource = { type: 'disk', path: stat.path, stat };
         const renderer = mountRendererWithState('pdf', preserved);
@@ -849,11 +986,11 @@ function bootstrap(): void {
           ext: stat.ext,
           size: stat.size,
         });
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
         applyPreservedViewOptions(renderer, 'pdf', preserved);
       } else if (stat.kind === 'mp4') {
-        const mountInfo = await mountVideoFile(stat.path);
-        if (reqId !== loadRequestSeq) return;
+        const mountInfo = await mountVideoFile(stat.path, signal);
+        if (reqId !== loadRequestSeq || signal.aborted) return;
 
         currentSource = { type: 'disk', path: stat.path, stat };
         const renderer = mountRendererWithState('mp4', preserved);
@@ -863,10 +1000,10 @@ function bootstrap(): void {
           ext: stat.ext,
           size: stat.size,
         });
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
       } else if (stat.kind === 'audio') {
-        const mountInfo = await mountAudioFile(stat.path);
-        if (reqId !== loadRequestSeq) return;
+        const mountInfo = await mountAudioFile(stat.path, signal);
+        if (reqId !== loadRequestSeq || signal.aborted) return;
 
         currentSource = { type: 'disk', path: stat.path, stat };
         const renderer = mountRendererWithState('audio', preserved);
@@ -876,10 +1013,10 @@ function bootstrap(): void {
           ext: stat.ext,
           size: stat.size,
         });
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
       } else if (stat.kind === 'image') {
-        const mountInfo = await mountImageFile(stat.path);
-        if (reqId !== loadRequestSeq) return;
+        const mountInfo = await mountImageFile(stat.path, signal);
+        if (reqId !== loadRequestSeq || signal.aborted) return;
 
         currentSource = { type: 'disk', path: stat.path, stat };
         const imageMeta = {
@@ -893,13 +1030,13 @@ function bootstrap(): void {
         } else {
           const renderer = mountRendererWithState('image', preserved);
           await renderer.loadImage?.(mountInfo, null, imageMeta);
-          if (reqId !== loadRequestSeq) return;
+          if (reqId !== loadRequestSeq || signal.aborted) return;
           applyPreservedViewOptions(renderer, 'image', preserved);
         }
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
       } else {
-        const buffer = await readFileBuffer(stat.path);
-        if (reqId !== loadRequestSeq) return;
+        const buffer = await readFileBuffer(stat.path, signal);
+        if (reqId !== loadRequestSeq || signal.aborted) return;
 
         currentSource = { type: 'disk', path: stat.path, stat };
         const bufferMeta = {
@@ -912,10 +1049,10 @@ function bootstrap(): void {
         } else {
           const renderer = mountRendererWithState(stat.kind, preserved);
           await renderer.loadBuffer?.(buffer, bufferMeta);
-          if (reqId !== loadRequestSeq) return;
+          if (reqId !== loadRequestSeq || signal.aborted) return;
           applyPreservedViewOptions(renderer, stat.kind, preserved);
         }
-        if (reqId !== loadRequestSeq) return;
+        if (reqId !== loadRequestSeq || signal.aborted) return;
       }
 
       activeError = null;
@@ -926,22 +1063,25 @@ function bootstrap(): void {
         void refreshWorkspaceList(stat.path);
       }
     } catch (err) {
-      if (reqId !== loadRequestSeq) return;
+      if (reqId !== loadRequestSeq || isAbortError(err)) {
+        if (reqId === loadRequestSeq && isLoading) {
+          isLoading = false;
+          syncUi();
+        }
+        return;
+      }
       if (options.isAutoRefresh) {
-        // 自动刷新遇到原子写入短暂锁定或缺失时静默跳过本轮
+        // 自动刷新遇到原子写入短暂锁定或缺失时静默跳过本轮，同时兜底清理残留 loading 状态
         console.debug('[file-preview] 自动刷新本轮跳过:', err);
+        if (isLoading) {
+          isLoading = false;
+          syncUi();
+        }
         return;
       }
 
       const apiErr = err instanceof SidecarApiError ? err : null;
-      const title =
-        apiErr?.status === 415
-          ? tr('暂不支持的文件格式', 'Unsupported file format')
-          : apiErr?.status === 404
-            ? tr('未找到目标文件', 'File not found')
-            : apiErr?.status === 403
-              ? tr('无法访问该路径', 'Access denied')
-              : tr('文档加载失败', 'Failed to load document');
+      const title = resolveApiErrorTitle(apiErr?.status);
       const message =
         apiErr?.userMessage ||
         (err instanceof Error
@@ -958,12 +1098,27 @@ function bootstrap(): void {
         path: nextStat.path,
         stat: nextStat,
       };
-      setErrorState(title, message, apiErr?.code, nextStat.path || rawPath);
+      setErrorState(title, message, apiErr?.code, nextStat.path || rawPath, {
+        resolveTitle: () => resolveApiErrorTitle(apiErr?.status),
+        resolveMessage: apiErr
+          ? () => resolveApiErrorMessage(apiErr.code, apiErr.status, apiErr.userMessage)
+          : err instanceof Error
+            ? () => err.message
+            : () =>
+                tr(
+                  '加载或渲染文件时出现未知错误。',
+                  'An unknown error occurred while loading or rendering the file.',
+                ),
+      });
+    } finally {
+      if (activeLoadAbortController === abortController) {
+        activeLoadAbortController = null;
+      }
     }
   }
 
   async function openLocalDroppedFile(file: File): Promise<void> {
-    const reqId = ++loadRequestSeq;
+    const reqId = cancelActiveLoadRequest();
     const classified = classifyDroppedFile(file.name);
 
     selectionToolbar.hide();
@@ -974,6 +1129,7 @@ function bootstrap(): void {
 
     if (!classified.kind) {
       currentSource = null;
+      const fallbackName = file.name;
       setErrorState(
         classified.errorTitle || tr('不支持的文件格式', 'Unsupported file format'),
         classified.errorMessage ||
@@ -981,6 +1137,19 @@ function bootstrap(): void {
             '不支持该文件格式，请确认文件为受支持的文档、图片、音视频或网页格式。',
             'Unsupported file format. Please choose a supported document, image, audio, video, or HTML file.',
           ),
+        undefined,
+        undefined,
+        {
+          resolveTitle: () =>
+            classifyDroppedFile(fallbackName).errorTitle ||
+            tr('不支持的文件格式', 'Unsupported file format'),
+          resolveMessage: () =>
+            classifyDroppedFile(fallbackName).errorMessage ||
+            tr(
+              '不支持该文件格式，请确认文件为受支持的文档、图片、音视频或网页格式。',
+              'Unsupported file format. Please choose a supported document, image, audio, video, or HTML file.',
+            ),
+        },
       );
       return;
     }
@@ -999,6 +1168,19 @@ function bootstrap(): void {
       `Parsing local file ${file.name}...`,
     );
     syncUi();
+
+    let createdObjectUrl: string | null = null;
+    let objectUrlOwnedByRenderer = false;
+    const revokePendingObjectUrl = (): void => {
+      if (createdObjectUrl && !objectUrlOwnedByRenderer) {
+        try {
+          URL.revokeObjectURL(createdObjectUrl);
+        } catch {
+          // 忽略释放异常
+        }
+        createdObjectUrl = null;
+      }
+    };
 
     try {
       if (classified.kind === 'html') {
@@ -1023,32 +1205,35 @@ function bootstrap(): void {
           size: file.size,
         });
       } else if (classified.kind === 'mp4') {
-        const objectUrl = URL.createObjectURL(file);
+        createdObjectUrl = URL.createObjectURL(file);
         const renderer = mountRendererWithState('mp4');
-        await renderer.loadVideo?.(null, objectUrl, {
+        await renderer.loadVideo?.(null, createdObjectUrl, {
           name: file.name,
           path: file.name,
           ext: classified.ext,
           size: file.size,
         });
+        objectUrlOwnedByRenderer = true;
       } else if (classified.kind === 'audio') {
-        const objectUrl = URL.createObjectURL(file);
+        createdObjectUrl = URL.createObjectURL(file);
         const renderer = mountRendererWithState('audio');
-        await renderer.loadAudio?.(null, objectUrl, {
+        await renderer.loadAudio?.(null, createdObjectUrl, {
           name: file.name,
           path: file.name,
           ext: classified.ext,
           size: file.size,
         });
+        objectUrlOwnedByRenderer = true;
       } else if (classified.kind === 'image') {
-        const objectUrl = URL.createObjectURL(file);
+        createdObjectUrl = URL.createObjectURL(file);
         const renderer = mountRendererWithState('image');
-        await renderer.loadImage?.(null, objectUrl, {
+        await renderer.loadImage?.(null, createdObjectUrl, {
           name: file.name,
           path: file.name,
           ext: classified.ext,
           size: file.size,
         });
+        objectUrlOwnedByRenderer = true;
       } else {
         const buffer = await file.arrayBuffer();
         if (reqId !== loadRequestSeq) return;
@@ -1061,16 +1246,36 @@ function bootstrap(): void {
         });
       }
 
-      if (reqId !== loadRequestSeq) return;
+      if (reqId !== loadRequestSeq) {
+        if (createdObjectUrl) {
+          try {
+            URL.revokeObjectURL(createdObjectUrl);
+          } catch {
+            // 忽略释放异常
+          }
+        }
+        return;
+      }
       isLoading = false;
       syncUi();
     } catch (err) {
+      revokePendingObjectUrl();
       if (reqId !== loadRequestSeq) return;
       const message =
         err instanceof Error
           ? err.message
           : tr('本地文件解析失败，请确认文件未损坏。', 'Failed to parse local file. Verify it is not corrupted.');
-      setErrorState(tr('本地文件渲染失败', 'Failed to render local file'), message);
+      setErrorState(tr('本地文件渲染失败', 'Failed to render local file'), message, undefined, undefined, {
+        resolveTitle: () => tr('本地文件渲染失败', 'Failed to render local file'),
+        resolveMessage:
+          err instanceof Error
+            ? () => err.message
+            : () =>
+                tr(
+                  '本地文件解析失败，请确认文件未损坏。',
+                  'Failed to parse local file. Verify it is not corrupted.',
+                ),
+      });
     }
   }
 
@@ -1079,41 +1284,64 @@ function bootstrap(): void {
   const hasDraggedFiles = (event: DragEvent): boolean =>
     Boolean(event.dataTransfer && Array.from(event.dataTransfer.types).includes('Files'));
 
-  window.addEventListener('dragenter', (e) => {
+  const resetDropOverlay = (): void => {
+    dragDepth = 0;
+    dropOverlay.hidden = true;
+  };
+
+  const handleWindowDragEnter = (e: DragEvent): void => {
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
     dragDepth += 1;
     dropOverlay.hidden = false;
     refreshLiquidGlass(dropBox);
-  });
+  };
 
-  window.addEventListener('dragover', (e) => {
+  const handleWindowDragOver = (e: DragEvent): void => {
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
     if (e.dataTransfer) {
       e.dataTransfer.dropEffect = 'copy';
     }
-  });
+  };
 
-  window.addEventListener('dragleave', (e) => {
+  const handleWindowDragLeave = (e: DragEvent): void => {
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
+    if (e.relatedTarget === null) {
+      resetDropOverlay();
+      return;
+    }
     dragDepth = Math.max(0, dragDepth - 1);
     if (dragDepth === 0) {
       dropOverlay.hidden = true;
     }
-  });
+  };
 
-  window.addEventListener('drop', (e) => {
+  const handleWindowDrop = (e: DragEvent): void => {
     if (!hasDraggedFiles(e)) return;
     e.preventDefault();
-    dragDepth = 0;
-    dropOverlay.hidden = true;
+    resetDropOverlay();
     const droppedFile = e.dataTransfer?.files?.[0];
     if (droppedFile) {
       void openLocalDroppedFile(droppedFile);
     }
-  });
+  };
+
+  const handleWindowDragEnd = (): void => {
+    resetDropOverlay();
+  };
+
+  const handleWindowBlur = (): void => {
+    resetDropOverlay();
+  };
+
+  window.addEventListener('dragenter', handleWindowDragEnter);
+  window.addEventListener('dragover', handleWindowDragOver);
+  window.addEventListener('dragleave', handleWindowDragLeave);
+  window.addEventListener('drop', handleWindowDrop);
+  window.addEventListener('dragend', handleWindowDragEnd);
+  window.addEventListener('blur', handleWindowBlur);
 
   // 检查当前磁盘文件是否有更新（结合 Page Visibility，后台/折叠时休眠节流）
   async function checkDiskFileUpdate(): Promise<void> {
@@ -1127,6 +1355,7 @@ function bootstrap(): void {
       return;
     }
 
+    const seqAtStart = loadRequestSeq;
     const targetPath = currentSource.path;
     const prevMtime = currentSource.stat.mtimeMs;
     const prevSize = currentSource.stat.size;
@@ -1134,12 +1363,15 @@ function bootstrap(): void {
     isPollingStat = true;
     try {
       const nextStat = await statFile(targetPath);
+      if (!autoRefreshEnabled || isLoading || loadRequestSeq !== seqAtStart) {
+        return;
+      }
       if (
         currentSource?.type === 'disk' &&
-        currentSource.path === targetPath &&
+        isSameDiskPath(currentSource.path, targetPath) &&
         (nextStat.mtimeMs !== prevMtime || nextStat.size !== prevSize)
       ) {
-        await openDiskFile(targetPath, { isAutoRefresh: true });
+        await openDiskFile(targetPath, { isAutoRefresh: true, prefetchedStat: nextStat });
       }
     } catch {
       // 轮询期间文件可能正处于写入替换中，忽略单次检测错误
@@ -1182,9 +1414,20 @@ function bootstrap(): void {
   });
 
   window.addEventListener('beforeunload', () => {
+    cancelActiveLoadRequest();
+    if (workspaceAbortController) {
+      workspaceAbortController.abort();
+      workspaceAbortController = null;
+    }
     window.clearInterval(pollTimer);
     document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
     window.removeEventListener('focus', handleVisibilityOrFocus);
+    window.removeEventListener('dragenter', handleWindowDragEnter);
+    window.removeEventListener('dragover', handleWindowDragOver);
+    window.removeEventListener('dragleave', handleWindowDragLeave);
+    window.removeEventListener('drop', handleWindowDrop);
+    window.removeEventListener('dragend', handleWindowDragEnd);
+    window.removeEventListener('blur', handleWindowBlur);
     if (toastTimer !== null) {
       window.clearTimeout(toastTimer);
       toastTimer = null;

@@ -8,6 +8,7 @@ import {
   collectDocxCjkLayout,
   type DocxCjkLayoutContext,
 } from '../utils/docxCjkLayout';
+import { getPageSections as queryPageSections } from '../utils/docxDomUtils';
 import {
   applyHeaderFooterFrameAlignment,
   collectDocxTabStops,
@@ -40,6 +41,8 @@ const FALLBACK_SIZER_VERTICAL_MARGIN = 38;
 const MAX_WORD_MATCHES = 2000;
 const FAR_SECTION_JUMP = 4;
 const MATHML_NS = 'http://www.w3.org/1998/Math/MathML';
+const XHTML_NS = 'http://www.w3.org/1999/xhtml';
+const BLOB_URL_IN_STYLE_RE = /blob:[^"'\s)]+/g;
 const BLOCK_CONTAINER_TAGS = new Set([
   'P',
   'DIV',
@@ -88,6 +91,70 @@ function roundZoom(value: number): number {
   return Math.round(value * 100) / 100;
 }
 
+function collectBlobUrlsFromElement(root: Element | DocumentFragment, target: Set<string>): void {
+  if (root instanceof HTMLImageElement) {
+    const src = root.getAttribute('src');
+    if (src && src.startsWith('blob:')) target.add(src);
+  }
+  if (root instanceof HTMLStyleElement) {
+    const css = root.textContent ?? '';
+    if (css.includes('blob:')) {
+      const matches = css.match(BLOB_URL_IN_STYLE_RE);
+      if (matches) {
+        for (const url of matches) target.add(url);
+      }
+    }
+  }
+  if (typeof root.querySelectorAll !== 'function') return;
+
+  for (const img of root.querySelectorAll<HTMLImageElement>('img[src^="blob:"]')) {
+    const src = img.getAttribute('src');
+    if (src && src.startsWith('blob:')) target.add(src);
+  }
+  for (const el of root.querySelectorAll('image')) {
+    const href =
+      el.getAttribute('href') ??
+      el.getAttribute('xlink:href') ??
+      el.getAttributeNS?.('http://www.w3.org/1999/xlink', 'href');
+    if (href && href.startsWith('blob:')) target.add(href);
+  }
+  for (const styleEl of root.querySelectorAll('style')) {
+    const css = styleEl.textContent ?? '';
+    if (!css.includes('blob:')) continue;
+    const matches = css.match(BLOB_URL_IN_STYLE_RE);
+    if (matches) {
+      for (const url of matches) target.add(url);
+    }
+  }
+}
+
+function collectBlobUrlsFromDom(root: HTMLElement): Set<string> {
+  const urls = new Set<string>();
+  collectBlobUrlsFromElement(root, urls);
+  return urls;
+}
+
+function collectBlobUrlsFromNodes(nodes: Iterable<Node>): Set<string> {
+  const urls = new Set<string>();
+  for (const node of nodes) {
+    if (node instanceof Element || node instanceof DocumentFragment) {
+      collectBlobUrlsFromElement(node, urls);
+    }
+  }
+  return urls;
+}
+
+function revokeBlobUrlSet(urls: Iterable<string>): void {
+  if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+  for (const url of urls) {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 /**
  * 规范化 docx-preview 生成的 MathML DOM：
  * docx-preview 会将 OMML 的 m:sup / m:sub / m:deg 映射为 <mn>，将 m:fName 映射为 <ms>，
@@ -116,10 +183,12 @@ async function renderSyntheticHeaderFooterTemplates(
   doc: any,
   sectProps: any,
   docxOptions: Partial<DocxPreviewOptions>,
-  stageEl: HTMLElement,
+  getStageEl: () => HTMLElement | null,
   cjkLayoutContext: DocxCjkLayoutContext,
+  isCancelled: () => boolean,
+  onCollectBlobUrls: (urls: Iterable<string>) => void,
 ): Promise<DocxHeaderFooterTemplates | null> {
-  if (!doc?.documentPart) return null;
+  if (isCancelled() || !doc?.documentPart || !getStageEl()) return null;
 
   const clonedStyles = Array.isArray(doc.stylesPart?.styles)
     ? doc.stylesPart.styles.map((st: any) => ({
@@ -162,6 +231,12 @@ async function renderSyntheticHeaderFooterTemplates(
     renderComments: false,
   });
 
+  const currentStage = getStageEl();
+  if (isCancelled() || !currentStage) {
+    revokeBlobUrlSet(collectBlobUrlsFromNodes(nodes));
+    return null;
+  }
+
   const tempHost = document.createElement('div');
   tempHost.style.position = 'absolute';
   tempHost.style.visibility = 'hidden';
@@ -171,17 +246,14 @@ async function renderSyntheticHeaderFooterTemplates(
   for (const node of nodes) {
     tempHost.appendChild(node);
   }
-  stageEl.appendChild(tempHost);
+  currentStage.appendChild(tempHost);
 
   try {
+    // 收集合成模板产生的 blob URL 到当前渲染代集合，待下一次清空或销毁时统一回收
+    onCollectBlobUrls(collectBlobUrlsFromDom(tempHost));
     applyDocxCjkLayout(tempHost, cjkLayoutContext);
-    const wrapperSections = Array.from(
-      tempHost.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx'),
-    );
-    const sections =
-      wrapperSections.length > 0
-        ? wrapperSections
-        : Array.from(tempHost.querySelectorAll<HTMLElement>('section.docx'));
+    normalizeDocxMathMl(tempHost);
+    const sections = queryPageSections(tempHost);
 
     const extractPair = (sec?: HTMLElement) => {
       if (!sec) return undefined;
@@ -237,8 +309,34 @@ export function createWordRenderer(): PreviewRenderer {
   let searchQuery = '';
   let matchGroups: HTMLElement[][] = [];
   let activeMatchIndex = -1;
+  let cachedSections: HTMLElement[] = [];
 
+  const activeBlobUrls = new Set<string>();
   const stateListeners = new Set<(info: PreviewStateInfo) => void>();
+
+  function revokeActiveBlobUrls(): void {
+    if (activeBlobUrls.size === 0) return;
+    revokeBlobUrlSet(activeBlobUrls);
+    activeBlobUrls.clear();
+  }
+
+  function registerBlobUrls(urls: Iterable<string>): void {
+    for (const url of urls) {
+      if (url.startsWith('blob:')) {
+        activeBlobUrls.add(url);
+      }
+    }
+  }
+
+  function refreshCachedSections(): HTMLElement[] {
+    cachedSections = queryPageSections(stageEl);
+    return cachedSections;
+  }
+
+  function getPageSections(): HTMLElement[] {
+    if (cachedSections.length > 0) return cachedSections;
+    return refreshCachedSections();
+  }
 
   function emitState(warning?: string): void {
     const info: PreviewStateInfo = {
@@ -261,17 +359,12 @@ export function createWordRenderer(): PreviewRenderer {
     dragPanner?.syncState();
   }
 
-  function getPageSections(): HTMLElement[] {
-    if (!stageEl) return [];
-    return Array.from(stageEl.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx'));
-  }
-
   function updateLayout(): void {
     if (destroyed || !viewportEl || !sizerEl || !scaleLayerEl || !stageEl || preparingGeneration !== 0) return;
 
     viewportEl.classList.toggle('is-fit-mode', fitMode);
 
-    const sections = getPageSections();
+    const sections = refreshCachedSections();
     const nextTotal = sections.length > 0 ? sections.length : stageEl.children.length > 0 ? 1 : 0;
     const totalChanged = nextTotal !== totalPages;
     totalPages = nextTotal;
@@ -360,18 +453,33 @@ export function createWordRenderer(): PreviewRenderer {
     const viewportRect = viewportEl.getBoundingClientRect();
     const probeY = viewportRect.top + Math.min(120, viewportRect.height * 0.35);
 
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < sections.length; i++) {
-      const rect = sections[i].getBoundingClientRect();
+    // 页面节按垂直位置单调递增，使用 O(log N) 二分定位替代每帧全量扫描
+    let lo = 0;
+    let hi = sections.length - 1;
+    let bestIdx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const rect = sections[mid].getBoundingClientRect();
       if (rect.top <= probeY && rect.bottom >= probeY) {
-        bestIdx = i;
+        bestIdx = mid;
         break;
       }
-      const dist = Math.min(Math.abs(rect.top - probeY), Math.abs(rect.bottom - probeY));
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestIdx = i;
+      if (rect.bottom < probeY) {
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+
+    if (bestIdx < 0) {
+      if (hi < 0) {
+        bestIdx = 0;
+      } else if (lo >= sections.length) {
+        bestIdx = sections.length - 1;
+      } else {
+        const prevDist = Math.abs(sections[hi].getBoundingClientRect().bottom - probeY);
+        const nextDist = Math.abs(sections[lo].getBoundingClientRect().top - probeY);
+        bestIdx = prevDist <= nextDist ? hi : lo;
       }
     }
 
@@ -417,7 +525,11 @@ export function createWordRenderer(): PreviewRenderer {
     const queryLower = trimmed.toLowerCase();
     const walker = document.createTreeWalker(stageEl, NodeFilter.SHOW_TEXT, {
       acceptNode(node) {
-        const parentTag = node.parentElement?.tagName;
+        const parent = node.parentElement;
+        if (!parent || parent.namespaceURI !== XHTML_NS || parent.closest('svg, math')) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        const parentTag = parent.tagName;
         if (parentTag === 'STYLE' || parentTag === 'SCRIPT' || parentTag === 'NOSCRIPT') {
           return NodeFilter.FILTER_REJECT;
         }
@@ -563,9 +675,12 @@ export function createWordRenderer(): PreviewRenderer {
 
     const gen = ++loadGeneration;
     preparingGeneration = gen;
+    const isCancelled = () => destroyed || gen !== loadGeneration;
     try {
       dragPanner?.reset();
       clearSearchHighlights();
+      revokeActiveBlobUrls();
+      cachedSections = [];
       stageEl.innerHTML = '';
       totalPages = 0;
       if (!preserveViewState) {
@@ -597,7 +712,7 @@ export function createWordRenderer(): PreviewRenderer {
       };
 
       const doc = await parseAsync(lastBuffer, docxOptions);
-      if (destroyed || gen !== loadGeneration) {
+      if (isCancelled()) {
         return;
       }
 
@@ -605,18 +720,19 @@ export function createWordRenderer(): PreviewRenderer {
       sanitizeDocxPageBackground(doc);
       const sectionPageConfigs = preprocessDocxPageFields(doc);
       await applyHeaderFooterFrameAlignment(doc);
-      if (destroyed || gen !== loadGeneration) {
+      if (isCancelled()) {
         return;
       }
 
       const cjkLayoutContext = await collectDocxCjkLayout(doc);
-      if (destroyed || gen !== loadGeneration) {
+      if (isCancelled()) {
         return;
       }
 
       const tabStopContext = collectDocxTabStops(doc);
       const renderedNodes = await renderDocument(doc, docxOptions);
-      if (destroyed || gen !== loadGeneration) {
+      if (isCancelled() || !stageEl) {
+        revokeBlobUrlSet(collectBlobUrlsFromNodes(renderedNodes));
         return;
       }
 
@@ -624,34 +740,36 @@ export function createWordRenderer(): PreviewRenderer {
       for (const node of renderedNodes) {
         stageEl.appendChild(node);
       }
+      registerBlobUrls(collectBlobUrlsFromDom(stageEl));
 
       applyDocxCjkLayout(stageEl, cjkLayoutContext);
       normalizeDocxAutoLineHeight(stageEl);
       normalizeDocxMathMl(stageEl);
       await waitForDocxMediaReady(stageEl);
-      if (destroyed || gen !== loadGeneration) {
+      if (isCancelled() || !stageEl) {
         return;
       }
 
-      if (scaleLayerEl) {
-        scaleLayerEl.style.transform = 'scale(1)';
-      }
       await paginateOverflowDocxSections(stageEl, paginationMeta, {
+        isCancelled,
         renderHeaderFooterTemplates: async (sectProps) =>
           renderSyntheticHeaderFooterTemplates(
             doc,
             sectProps,
             docxOptions,
-            stageEl!,
+            () => stageEl,
             cjkLayoutContext,
+            isCancelled,
+            registerBlobUrls,
           ),
       });
-      if (destroyed || gen !== loadGeneration) {
+      if (isCancelled() || !stageEl) {
         return;
       }
 
       resolveDocxPageFields(stageEl, sectionPageConfigs);
       recalculateDocxTabStops(stageEl, tabStopContext);
+      refreshCachedSections();
 
       if (preserveViewState && searchQuery) {
         applySearchHighlights(searchQuery);
@@ -677,6 +795,40 @@ export function createWordRenderer(): PreviewRenderer {
 
   return {
     mount(container: HTMLElement): void {
+      // 清理重复 mount 时可能残留的 observer、rAF、事件监听、blob URL 与缓存尺寸
+      if (rafLayoutId !== null) {
+        cancelAnimationFrame(rafLayoutId);
+        rafLayoutId = null;
+      }
+      if (rafScrollId !== null) {
+        cancelAnimationFrame(rafScrollId);
+        rafScrollId = null;
+      }
+      if (resizeObserver) {
+        resizeObserver.disconnect();
+        resizeObserver = null;
+      }
+      if (viewportEl) {
+        viewportEl.removeEventListener('scroll', handleViewportScroll);
+        if (dragPanner) {
+          viewportEl.removeEventListener('mousedown', dragPanner.handleMouseDown);
+          viewportEl.removeEventListener('mousemove', dragPanner.handleHoverMove);
+          viewportEl.removeEventListener('mouseleave', dragPanner.handleMouseLeave);
+          viewportEl.removeEventListener('click', dragPanner.handleClickCapture, true);
+        }
+      }
+      dragPanner?.destroy();
+      dragPanner = null;
+      revokeActiveBlobUrls();
+      cachedSections = [];
+      lastAppliedWidth = -1;
+      lastAppliedHeight = -1;
+      lastAppliedScale = -1;
+      lastObservedViewportWidth = -1;
+      lastObservedViewportHeight = -1;
+      lastObservedScaleLayerWidth = -1;
+      lastObservedScaleLayerHeight = -1;
+
       if (destroyed) {
         destroyed = false;
       }
@@ -706,7 +858,6 @@ export function createWordRenderer(): PreviewRenderer {
       viewportEl.addEventListener('scroll', handleViewportScroll, { passive: true });
 
       // 挂载放大后鼠标拖拽平移控制器（悬停文字选字、空白处拖拽平移）
-      dragPanner?.destroy();
       dragPanner = createDragPanner({
         getScrollContainer: () => viewportEl,
         isEnabled: () => {
@@ -893,6 +1044,8 @@ export function createWordRenderer(): PreviewRenderer {
       if (stageEl) {
         stageEl.innerHTML = '';
       }
+      revokeActiveBlobUrls();
+      cachedSections = [];
       if (rootEl) {
         rootEl.remove();
       }

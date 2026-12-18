@@ -108,7 +108,9 @@ textarea {
     .fp-word-viewport,
     .fp-excel-viewport,
     .fp-image-viewport,
-    .fp-html-source-body
+    .fp-html-source-body,
+    .fp-ppt-thumbs-list,
+    .fp-pdf-thumbs-list
   )::-webkit-scrollbar {
     width: 10px;
     height: 10px;
@@ -122,7 +124,9 @@ textarea {
     .fp-word-viewport,
     .fp-excel-viewport,
     .fp-image-viewport,
-    .fp-html-source-body
+    .fp-html-source-body,
+    .fp-ppt-thumbs-list,
+    .fp-pdf-thumbs-list
   )::-webkit-scrollbar-thumb {
     background-color: var(--fc-scrollbar-thumb);
     border-radius: 999px;
@@ -138,7 +142,9 @@ textarea {
     .fp-word-viewport,
     .fp-excel-viewport,
     .fp-image-viewport,
-    .fp-html-source-body
+    .fp-html-source-body,
+    .fp-ppt-thumbs-list,
+    .fp-pdf-thumbs-list
   )::-webkit-scrollbar-track {
     background: transparent;
   }
@@ -1066,6 +1072,13 @@ textarea {
   letter-spacing: -0.02em;
 }
 
+.fp-drawer-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
 /* 快捷打开卡 */
 .fp-quick-open {
   padding: 14px;
@@ -1942,6 +1955,7 @@ dialog.fp-drawer-dialog[open]::backdrop {
   border-radius: var(--fc-radius-pill);
   background-color: var(--fc-success);
   color: #ffffff;
+  color: light-dark(#ffffff, #052e16);
   box-shadow: var(--fc-shadow-e2);
   font-size: 11.5px;
   font-weight: 600;
@@ -2084,7 +2098,7 @@ dialog.fp-drawer-dialog[open]::backdrop {
   background-color: color-mix(in srgb, var(--fc-surface-block) 90%, var(--fc-on-surface));
 }
 
-/* 非位移类的颜色/透明度过渡始终保留，减少动态效果用户也能获得平滑色彩响应 */
+/* 按钮统一过渡（无减少动态偏好时同时含 transform 弹性过渡；减少动态时下方自动收敛为非位移属性） */
 .fp-btn,
 .fc-icon-btn,
 .fp-seg-btn,
@@ -2095,7 +2109,8 @@ dialog.fp-drawer-dialog[open]::backdrop {
     background-color var(--fc-duration-fast) var(--fc-ease-standard),
     color var(--fc-duration-fast) var(--fc-ease-standard),
     box-shadow var(--fc-duration-fast) var(--fc-ease-standard),
-    opacity var(--fc-duration-fast) var(--fc-ease-standard);
+    opacity var(--fc-duration-fast) var(--fc-ease-standard),
+    transform var(--fc-duration-normal) var(--fc-ease-droplet);
 }
 
 .fp-file-item,
@@ -2137,19 +2152,17 @@ dialog.fp-drawer-dialog[open]::backdrop {
 
 /* 空间位移、缩放、液滴弹簧与持续呼吸/旋转动画仅在无减少动态偏好时启用 */
 @media (prefers-reduced-motion: no-preference) {
-  /* 抽屉展开时底层舞台轻微退行缩放（复刻 FlClash PageTransition recededShrink） */
+  /* 抽屉展开时底层舞台轻微退行缩放（复刻 FlClash PageTransition recededShrink，移除整屏 filter 避免重绘抖动） */
   .fp-shell-stage {
     transition:
       transform var(--fc-duration-normal) var(--fc-ease-push),
-      border-radius var(--fc-duration-normal) var(--fc-ease-push),
-      filter var(--fc-duration-normal) var(--fc-ease-standard);
+      border-radius var(--fc-duration-normal) var(--fc-ease-push);
   }
 
   .fp-shell:has(dialog.fp-drawer-dialog[open]) .fp-shell-stage {
     transform: scale(0.986);
     border-radius: 14px;
     overflow: hidden;
-    filter: brightness(0.96);
   }
 
   /* 分段控制器连续滑动物理胶囊 */
@@ -2174,20 +2187,6 @@ dialog.fp-drawer-dialog[open]::backdrop {
 
   .fp-hero.is-scanning .fp-hero__deco {
     animation: fp-spin 8s linear infinite;
-  }
-
-  .fp-btn,
-  .fc-icon-btn,
-  .fp-sel-btn,
-  .fp-seg-btn,
-  .fc-segmented__btn,
-  .fc-tab {
-    transition:
-      background-color var(--fc-duration-fast) var(--fc-ease-standard),
-      color var(--fc-duration-fast) var(--fc-ease-standard),
-      box-shadow var(--fc-duration-fast) var(--fc-ease-standard),
-      opacity var(--fc-duration-fast) var(--fc-ease-standard),
-      transform var(--fc-duration-normal) var(--fc-ease-droplet);
   }
 
   .fp-btn:not(:disabled, [aria-disabled="true"]):active,
@@ -2383,10 +2382,6 @@ dialog.fp-drawer-dialog[open]::backdrop {
 }
 
 @container (inline-size < 500px) {
-  .fp-hide-xs {
-    display: none;
-  }
-
   .fp-toolbar-row {
     padding: 6px 10px;
     gap: 6px;
@@ -2414,11 +2409,45 @@ dialog.fp-drawer-dialog[open]::backdrop {
   }
 }
 
-@media (max-width: 480px) {
-  .fp-hide-xs {
+@container (inline-size < 360px) {
+  .fp-toolbar-row {
+    padding: 5px 8px;
+    gap: 4px;
+  }
+
+  .fp-toolbar-group {
+    gap: 3px;
+  }
+
+  .fp-toolbar-sep,
+  .fp-toolbar-primary .fp-kind-badge,
+  .fp-toolbar-primary .fp-status-pill {
     display: none;
   }
 
+  .fp-toolbar-primary .fp-btn {
+    padding: 0 7px;
+  }
+
+  .fp-toolbar-primary .fp-btn-appearance {
+    padding: 0 6px;
+    gap: 4px;
+  }
+}
+
+@container (inline-size < 310px) {
+  .fp-btn-files > span {
+    display: none;
+  }
+}
+
+@media (max-width: 500px) {
+  .fp-hide-xs {
+    display: none;
+  }
+}
+
+@media (max-width: 480px) {
   .fp-welcome-host {
     padding: 12px 10px 24px;
   }
@@ -2483,6 +2512,15 @@ dialog.fp-drawer-dialog[open]::backdrop {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .fp-btn,
+  .fc-icon-btn,
+  .fp-seg-btn,
+  .fc-segmented__btn,
+  .fc-tab,
+  .fp-sel-btn {
+    transition-property: background-color, color, box-shadow, opacity;
+  }
+
   dialog.fp-drawer-dialog,
   dialog.fp-drawer-dialog::backdrop,
   .fp-appearance-popover[popover] {

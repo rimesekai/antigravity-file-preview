@@ -14,10 +14,14 @@
   --fc-lg-tint-pill: rgba(244, 244, 244, 0.64);
   --fc-lg-tint-menu: rgba(250, 251, 253, 0.72);
   --fc-lg-tint-tinted: color-mix(in srgb, var(--fc-primary) 78%, transparent);
+  --fc-lg-tint-lens: rgba(255, 255, 255, 0.08);
 
   --fc-lg-sat-regular: 2.08;
   --fc-lg-sat-pill: 2.1;
   --fc-lg-sat-menu: 1.95;
+
+  --fc-lg-bright-menu: 1.04;
+  --fc-lg-bright-lens: 1.03;
 
   --fc-lg-rim-top: rgba(255, 255, 255, 0.88);
   --fc-lg-rim-bottom: rgba(255, 255, 255, 0.56);
@@ -31,6 +35,7 @@
     --fc-lg-tint-regular: light-dark(rgba(253, 253, 253, 0.62), rgba(54, 50, 46, 0.64));
     --fc-lg-tint-pill: light-dark(rgba(244, 244, 244, 0.64), rgba(54, 50, 46, 0.58));
     --fc-lg-tint-menu: light-dark(rgba(250, 251, 253, 0.72), rgba(44, 40, 37, 0.76));
+    --fc-lg-tint-lens: light-dark(rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.06));
     --fc-lg-rim-top: light-dark(rgba(255, 255, 255, 0.88), rgba(255, 255, 255, 0.42));
     --fc-lg-rim-bottom: light-dark(rgba(255, 255, 255, 0.56), rgba(255, 255, 255, 0.22));
     --fc-lg-rim-side: light-dark(rgba(255, 255, 255, 0.14), rgba(255, 255, 255, 0.06));
@@ -46,6 +51,7 @@
     --fc-lg-tint-regular: rgba(54, 50, 46, 0.64);
     --fc-lg-tint-pill: rgba(54, 50, 46, 0.58);
     --fc-lg-tint-menu: rgba(44, 40, 37, 0.76);
+    --fc-lg-tint-lens: rgba(255, 255, 255, 0.06);
     --fc-lg-rim-top: rgba(255, 255, 255, 0.42);
     --fc-lg-rim-bottom: rgba(255, 255, 255, 0.22);
     --fc-lg-rim-side: rgba(255, 255, 255, 0.06);
@@ -60,6 +66,8 @@
   --fc-lg-sat-regular: 2.65;
   --fc-lg-sat-pill: 1.95;
   --fc-lg-sat-menu: 1.8;
+  --fc-lg-bright-menu: 1.16;
+  --fc-lg-bright-lens: 1.14;
 }
 
 /* 零权重兜底 position，避免覆盖 fixed / absolute 浮层自身定位 */
@@ -168,8 +176,7 @@
 :root[data-liquid-glass="true"] .fc-glass--menu {
   --fc-lg-blur: 15px;
   --fc-lg-sat: var(--fc-lg-sat-menu);
-  --fc-lg-bright: 1.04;
-  --fc-lg-bright: light-dark(1.04, 1.16);
+  --fc-lg-bright: var(--fc-lg-bright-menu);
   --fc-lg-bg: var(--fc-lg-tint-menu);
 }
 
@@ -183,10 +190,8 @@
 :root[data-liquid-glass="true"] .fc-glass--lens {
   --fc-lg-blur: 0.4px;
   --fc-lg-sat: 1.25;
-  --fc-lg-bright: 1.03;
-  --fc-lg-bright: light-dark(1.03, 1.14);
-  --fc-lg-bg: rgba(255, 255, 255, 0.08);
-  --fc-lg-bg: light-dark(rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0.06));
+  --fc-lg-bright: var(--fc-lg-bright-lens);
+  --fc-lg-bg: var(--fc-lg-tint-lens);
   box-shadow:
     0 0 0 0.75px var(--fc-lg-hairline-side),
     inset 0 1.4px 1px rgba(255, 255, 255, 0.92),

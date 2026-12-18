@@ -30,6 +30,7 @@ const DEFAULT_COOLDOWN_MS = 120;
 const DEFAULT_RESET_TIMEOUT_MS = 180;
 const EDGE_TOLERANCE_PX = 2;
 const INERTIA_GAP_RESET_MS = 85;
+const INERTIA_STALL_DECAY_MAX_GAP_MS = 320;
 const DISCRETE_STEP_MIN_DELTA = 80;
 const DISCRETE_STEP_MIN_GAP_MS = 40;
 
@@ -68,6 +69,7 @@ export function createWheelPager(options: WheelPagerOptions): WheelPagerControll
   let lastDirection: -1 | 0 | 1 = 0;
   let lastTriggerTime = Number.NEGATIVE_INFINITY;
   let lastEventTime = Number.NEGATIVE_INFINITY;
+  let lastAbsDelta = 0;
   let inInertia = false;
   let resetTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -82,6 +84,7 @@ export function createWheelPager(options: WheelPagerOptions): WheelPagerControll
     clearResetTimer();
     accum = 0;
     lastDirection = 0;
+    lastAbsDelta = 0;
     inInertia = false;
   }
 
@@ -91,6 +94,7 @@ export function createWheelPager(options: WheelPagerOptions): WheelPagerControll
       resetTimer = null;
       accum = 0;
       lastDirection = 0;
+      lastAbsDelta = 0;
       inInertia = false;
     }, resetTimeoutMs);
   }
@@ -124,23 +128,34 @@ export function createWheelPager(options: WheelPagerOptions): WheelPagerControll
     const now = nowFn();
     const gap = now - lastEventTime;
     lastEventTime = now;
+    const absDy = Math.abs(dy);
 
     if (dir !== lastDirection) {
       accum = 0;
+      lastAbsDelta = 0;
       inInertia = false;
       lastDirection = dir;
     }
 
     if (inInertia) {
+      // 主线程渲染卡顿 > 85ms 后若紧接着收到单调衰减的小幅惯性尾波，仍视为上一手势余波抑制连翻
+      const isDecayingTail =
+        absDy < DISCRETE_STEP_MIN_DELTA &&
+        lastAbsDelta > 0 &&
+        absDy <= lastAbsDelta &&
+        gap <= INERTIA_STALL_DECAY_MAX_GAP_MS;
       const isNewGesture =
-        gap > INERTIA_GAP_RESET_MS ||
-        (Math.abs(dy) >= DISCRETE_STEP_MIN_DELTA && gap > DISCRETE_STEP_MIN_GAP_MS);
+        (gap > INERTIA_GAP_RESET_MS && !isDecayingTail) ||
+        (absDy >= DISCRETE_STEP_MIN_DELTA && gap > DISCRETE_STEP_MIN_GAP_MS);
+      lastAbsDelta = absDy;
       if (!isNewGesture) {
         event.preventDefault();
         scheduleReset();
         return;
       }
       inInertia = false;
+    } else {
+      lastAbsDelta = absDy;
     }
 
     if (now - lastTriggerTime < cooldownMs) {

@@ -5,7 +5,7 @@
  */
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,8 +38,22 @@ for (const entry of runtimeEntries) {
   }
 }
 
-const stageDir = join(tmpdir(), `file-preview-pack-${Date.now()}`);
-mkdirSync(stageDir, { recursive: true });
+/**
+ * 解析当前平台的 tar 可执行文件路径：
+ * Windows 下优先使用 System32 内置 bsdtar，避免命中 Git/MSYS GNU tar 将盘符解析为远程主机。
+ * @returns {string}
+ */
+function resolveTarExecutable() {
+  if (process.platform === 'win32' && process.env.SystemRoot) {
+    const systemTar = join(process.env.SystemRoot, 'System32', 'tar.exe');
+    if (existsSync(systemTar)) {
+      return systemTar;
+    }
+  }
+  return 'tar';
+}
+
+const stageDir = mkdtempSync(join(tmpdir(), 'file-preview-pack-'));
 
 try {
   for (const entry of runtimeEntries) {
@@ -52,7 +66,9 @@ try {
 
   mkdirSync(outDir, { recursive: true });
   rmSync(tarPath, { force: true });
-  execFileSync('tar', ['-C', stageDir, '-czf', tarPath, ...runtimeEntries], { stdio: 'inherit' });
+  execFileSync(resolveTarExecutable(), ['-C', stageDir, '-czf', tarPath, ...runtimeEntries], {
+    stdio: 'inherit',
+  });
 
   const buf = readFileSync(tarPath);
   const sha256 = createHash('sha256').update(buf).digest('hex');

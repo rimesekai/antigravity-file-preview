@@ -1,7 +1,20 @@
+import {
+  DOCX_SECTION_END_CLASS_PREFIX,
+  getPageSections,
+  measurePixelToPoint,
+  resolveSectionIndexStep,
+  xmlAttr,
+  xmlChildElements,
+  xmlFirstChild,
+  xmlLocalName,
+  type XmlElementLike,
+} from './docxDomUtils';
+
+export { DOCX_SECTION_END_CLASS_PREFIX };
+
 export const DOCX_PAGE_FIELD_TOKEN = '\uE001FP_FIELD:PAGE\uE001';
 export const DOCX_NUMPAGES_FIELD_TOKEN = '\uE001FP_FIELD:NUMPAGES\uE001';
 export const DOCX_SECTIONPAGES_FIELD_TOKEN = '\uE001FP_FIELD:SECTIONPAGES\uE001';
-export const DOCX_SECTION_END_CLASS_PREFIX = 'fp-sect-end-';
 export const DOCX_TAB_PARA_CLASS_PREFIX = 'fp-tabs-';
 const EMPTY_FIRST_HEADER_FOOTER_REL_ID = '__fp_empty_first__';
 
@@ -27,15 +40,72 @@ interface ComplexFieldFrame {
   instr: string;
   hasSeparate: boolean;
   resultRunIndices: number[];
+  lastFormatRun: Record<string, any> | null;
 }
 
 const PAGE_FIELD_REGEX = /^\s*(PAGE|NUMPAGES|SECTIONPAGES)(?:\s|\\|$)/i;
+const FIELD_FORMAT_SWITCH_REGEX = /\\\*\s*(ROMAN|roman|ALPHABETIC|alphabetic|Arabic|arabic)\b/;
+const EXPLICIT_FORMAT_FIELD_TOKEN_REGEX =
+  /\uE001FP_FIELD:(PAGE|NUMPAGES|SECTIONPAGES):(upperRoman|lowerRoman|upperLetter|lowerLetter|decimal)\uE001/g;
 
 const FIELD_TOKEN_MAP: Record<PageFieldKind, string> = {
   PAGE: DOCX_PAGE_FIELD_TOKEN,
   NUMPAGES: DOCX_NUMPAGES_FIELD_TOKEN,
   SECTIONPAGES: DOCX_SECTIONPAGES_FIELD_TOKEN,
 };
+
+function parseFieldFormatSwitch(instruction?: string | null): string | null {
+  if (!instruction) return null;
+  const match = FIELD_FORMAT_SWITCH_REGEX.exec(instruction);
+  if (!match) return null;
+  switch (match[1]) {
+    case 'ROMAN':
+      return 'upperRoman';
+    case 'roman':
+      return 'lowerRoman';
+    case 'ALPHABETIC':
+      return 'upperLetter';
+    case 'alphabetic':
+      return 'lowerLetter';
+    case 'Arabic':
+    case 'arabic':
+      return 'decimal';
+    default:
+      return null;
+  }
+}
+
+function buildFieldToken(kind: PageFieldKind, instruction?: string | null): string {
+  const explicitFmt = parseFieldFormatSwitch(instruction);
+  if (!explicitFmt || (kind === 'NUMPAGES' && explicitFmt === 'decimal')) {
+    return FIELD_TOKEN_MAP[kind];
+  }
+  return `\uE001FP_FIELD:${kind}:${explicitFmt}\uE001`;
+}
+
+function hasRunFormatting(node: Record<string, any> | null | undefined): boolean {
+  if (!node || typeof node !== 'object') return false;
+  return Boolean(
+    (node.cssStyle && typeof node.cssStyle === 'object' && Object.keys(node.cssStyle).length > 0) ||
+      node.styleName ||
+      node.className,
+  );
+}
+
+function extractRunFormatting(node: Record<string, any> | null | undefined): Record<string, any> {
+  const props: Record<string, any> = {};
+  if (!node || typeof node !== 'object') return props;
+  if (node.cssStyle && typeof node.cssStyle === 'object') {
+    props.cssStyle = { ...node.cssStyle };
+  }
+  if (typeof node.styleName === 'string' && node.styleName) {
+    props.styleName = node.styleName;
+  }
+  if (typeof node.className === 'string' && node.className) {
+    props.className = node.className;
+  }
+  return props;
+}
 
 /**
  * 解析 Word 域指令中的页码域类型，非页码域返回 null。
@@ -127,13 +197,22 @@ export function rewriteParagraphPageFields(children: unknown[]): boolean {
     if (!child || typeof child !== 'object') continue;
 
     if (child.type === 'simpleField') {
-      const kind = parsePageFieldKind(child.instruction);
-      if (kind) {
-        nextChildren[i] = {
-          type: 'run',
-          children: [{ type: 'text', text: FIELD_TOKEN_MAP[kind] }],
-        };
-        changed = true;
+      if (fieldStack.length === 0) {
+        const kind = parsePageFieldKind(child.instruction);
+        if (kind) {
+          const firstChildRun = Array.isArray(child.children)
+            ? (child.children.find(
+                (sub: any) => sub && typeof sub === 'object' && sub.type === 'run',
+              ) as Record<string, any> | undefined)
+            : undefined;
+          const fmtSource = hasRunFormatting(firstChildRun) ? firstChildRun : child;
+          nextChildren[i] = {
+            type: 'run',
+            ...extractRunFormatting(fmtSource),
+            children: [{ type: 'text', text: buildFieldToken(kind, child.instruction) }],
+          };
+          changed = true;
+        }
       }
       continue;
     }
@@ -148,17 +227,27 @@ export function rewriteParagraphPageFields(children: unknown[]): boolean {
       if (sub.type === 'complexField') {
         hasFieldMarker = true;
         if (sub.charType === 'begin') {
-          fieldStack.push({ instr: '', hasSeparate: false, resultRunIndices: [] });
+          fieldStack.push({
+            instr: '',
+            hasSeparate: false,
+            resultRunIndices: [],
+            lastFormatRun: hasRunFormatting(child) ? child : null,
+          });
         } else if (sub.charType === 'separate') {
           if (fieldStack.length > 0) {
-            fieldStack[fieldStack.length - 1].hasSeparate = true;
+            const top = fieldStack[fieldStack.length - 1];
+            top.hasSeparate = true;
+            if (hasRunFormatting(child)) {
+              top.lastFormatRun = child;
+            }
           }
         } else if (sub.charType === 'end') {
           const frame = fieldStack.pop();
-          if (frame) {
+          // 仅对顶层域输出页码占位，避免嵌套域（如 { IF { PAGE } > 1 ... }）冒出裸页码
+          if (frame && fieldStack.length === 0) {
             const kind = parsePageFieldKind(frame.instr);
             if (kind) {
-              const token = FIELD_TOKEN_MAP[kind];
+              const token = buildFieldToken(kind, frame.instr);
               if (frame.resultRunIndices.length > 0) {
                 const firstIdx = frame.resultRunIndices[0];
                 const firstRun = nextChildren[firstIdx] as Record<string, any> | null;
@@ -169,9 +258,11 @@ export function rewriteParagraphPageFields(children: unknown[]): boolean {
                   nextChildren[frame.resultRunIndices[k]] = null;
                 }
               } else {
-                // 无缓存结果 run 时，直接将 end 占位替换为可渲染的普通 run
+                // 无缓存结果 run 时，保留末 run 样式并将 end 占位替换为可渲染的普通 run
+                const fmtSource = hasRunFormatting(child) ? child : frame.lastFormatRun;
                 nextChildren[i] = {
                   type: 'run',
+                  ...extractRunFormatting(fmtSource),
                   children: [{ type: 'text', text: token }],
                 };
               }
@@ -186,12 +277,18 @@ export function rewriteParagraphPageFields(children: unknown[]): boolean {
           if (!top.hasSeparate && typeof sub.text === 'string') {
             top.instr += sub.text;
           }
+          if (hasRunFormatting(child)) {
+            top.lastFormatRun = child;
+          }
         }
       }
     }
 
     if (!hasFieldMarker && fieldStack.length > 0) {
       const top = fieldStack[fieldStack.length - 1];
+      if (hasRunFormatting(child)) {
+        top.lastFormatRun = child;
+      }
       if (top.hasSeparate) {
         top.resultRunIndices.push(i);
       }
@@ -378,21 +475,6 @@ export function preprocessDocxPageFields(doc: any): DocxSectionPageConfig[] {
   return sectionConfigs;
 }
 
-function findMaxEndedSectionIndex(sectionEl: HTMLElement): number | null {
-  const markers = sectionEl.querySelectorAll(`[class*="${DOCX_SECTION_END_CLASS_PREFIX}"]`);
-  let maxIdx: number | null = null;
-  for (const el of markers) {
-    for (const cls of el.classList) {
-      if (!cls.startsWith(DOCX_SECTION_END_CLASS_PREFIX)) continue;
-      const parsed = Number.parseInt(cls.slice(DOCX_SECTION_END_CLASS_PREFIX.length), 10);
-      if (Number.isFinite(parsed) && (maxIdx === null || parsed > maxIdx)) {
-        maxIdx = parsed;
-      }
-    }
-  }
-  return maxIdx;
-}
-
 /**
  * 在 DOM 挂载到 stageEl 之后，将各页中的页码域占位符替换为该页实际计算出的页码/总页数。
  */
@@ -400,9 +482,7 @@ export function resolveDocxPageFields(
   stageEl: HTMLElement,
   sectionConfigs: DocxSectionPageConfig[],
 ): void {
-  const sections = Array.from(stageEl.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx'));
-  const targetSections =
-    sections.length > 0 ? sections : Array.from(stageEl.querySelectorAll<HTMLElement>('section.docx'));
+  const targetSections = getPageSections(stageEl);
   if (targetSections.length === 0) return;
 
   const totalPages = targetSections.length;
@@ -410,15 +490,10 @@ export function resolveDocxPageFields(
 
   const pageSectionIndices: number[] = [];
   let currentSectIdx = 0;
-  for (const secEl of targetSections) {
-    const endedIdx = findMaxEndedSectionIndex(secEl);
-    if (endedIdx !== null) {
-      const clampedEnded = Math.min(endedIdx, maxSectIdx);
-      pageSectionIndices.push(clampedEnded);
-      currentSectIdx = Math.min(clampedEnded + 1, maxSectIdx);
-    } else {
-      pageSectionIndices.push(currentSectIdx);
-    }
+  for (let i = 0; i < totalPages; i += 1) {
+    const step = resolveSectionIndexStep(targetSections[i], i, currentSectIdx, maxSectIdx);
+    pageSectionIndices.push(step.sectIdx);
+    currentSectIdx = step.nextSectIdx;
   }
 
   const sectionPageCounts = new Map<number, number>();
@@ -444,19 +519,33 @@ export function resolveDocxPageFields(
     const secEl = targetSections[i];
     const sectIdx = pageSectionIndices[i];
     const format = sectionConfigs[sectIdx]?.format;
-    const pageText = formatPageNumber(pageNumbers[i], format);
-    const numPagesText = formatPageNumber(totalPages, format);
-    const sectionPagesText = formatPageNumber(sectionPageCounts.get(sectIdx) ?? totalPages, format);
+    const pageNum = pageNumbers[i];
+    const sectionPages = sectionPageCounts.get(sectIdx) ?? totalPages;
+    const pageText = formatPageNumber(pageNum, format);
+    // NUMPAGES 默认采用十进制阿拉伯数字（除非域指令显式指定 \* ROMAN / \* roman / \* ALPHABETIC 等开关）
+    const numPagesText = formatPageNumber(totalPages, 'decimal');
+    const sectionPagesText = formatPageNumber(sectionPages, format);
 
     const walker = document.createTreeWalker(secEl, NodeFilter.SHOW_TEXT);
     let node = walker.nextNode();
     while (node) {
       const val = node.nodeValue;
       if (val && val.includes('\uE001FP_FIELD:')) {
-        node.nodeValue = val
+        let replaced = val
           .replaceAll(DOCX_PAGE_FIELD_TOKEN, pageText)
           .replaceAll(DOCX_NUMPAGES_FIELD_TOKEN, numPagesText)
           .replaceAll(DOCX_SECTIONPAGES_FIELD_TOKEN, sectionPagesText);
+        if (replaced.includes('\uE001FP_FIELD:')) {
+          replaced = replaced.replace(
+            EXPLICIT_FORMAT_FIELD_TOKEN_REGEX,
+            (_full, kind: PageFieldKind, explicitFmt: string) => {
+              const rawVal =
+                kind === 'PAGE' ? pageNum : kind === 'NUMPAGES' ? totalPages : sectionPages;
+              return formatPageNumber(rawVal, explicitFmt);
+            },
+          );
+        }
+        node.nodeValue = replaced;
       }
       node = walker.nextNode();
     }
@@ -557,15 +646,39 @@ export function collectDocxTabStops(doc: any): DocxTabStopContext {
   return { tabParagraphs, defaultTabStop };
 }
 
-function measurePixelToPoint(container: HTMLElement): number {
-  const probe = document.createElement('div');
-  probe.style.position = 'absolute';
-  probe.style.visibility = 'hidden';
-  probe.style.width = '100pt';
-  container.appendChild(probe);
-  const px = probe.offsetWidth;
-  probe.remove();
-  return px > 0 ? 100 / px : 72 / 96;
+function collectTabParagraphBuckets(
+  stageEl: HTMLElement,
+  tabParagraphs: Map<string, DocxTabStop[]>,
+): Map<string, HTMLElement[]> {
+  const buckets = new Map<string, HTMLElement[]>();
+  const allParas = Array.from(stageEl.querySelectorAll<HTMLElement>('p'));
+
+  if (allParas.length > 0) {
+    for (const p of allParas) {
+      const classes = p.classList
+        ? Array.from(p.classList)
+        : (p.className ?? '').split(/\s+/);
+      for (const cls of classes) {
+        if (!cls.startsWith(DOCX_TAB_PARA_CLASS_PREFIX) || !tabParagraphs.has(cls)) continue;
+        let list = buckets.get(cls);
+        if (!list) {
+          list = [];
+          buckets.set(cls, list);
+        }
+        list.push(p);
+      }
+    }
+    return buckets;
+  }
+
+  // 兼容极简测试 Mock（仅处理 `p.fp-tabs-*` 选择器）
+  for (const markerClass of tabParagraphs.keys()) {
+    const matched = Array.from(stageEl.querySelectorAll<HTMLElement>(`p.${markerClass}`));
+    if (matched.length > 0) {
+      buckets.set(markerClass, matched);
+    }
+  }
+  return buckets;
 }
 
 /**
@@ -581,67 +694,81 @@ export function recalculateDocxTabStops(
   const defaultSizePt = Number.parseFloat(tabCtx.defaultTabStop ?? '36pt') || 36;
   const maxTabs = 50;
 
+  const buckets = collectTabParagraphBuckets(stageEl, tabCtx.tabParagraphs);
+  if (buckets.size === 0) return;
+
+  const workItems: Array<{
+    p: HTMLElement;
+    rawTabs: DocxTabStop[];
+    stopEls: HTMLElement[];
+  }> = [];
+
+  // 阶段 1：收集全部含制表位段落并批量重置，避免跨段落交替读写触发多次回流
   for (const [markerClass, rawTabs] of tabCtx.tabParagraphs) {
-    const paragraphs = stageEl.querySelectorAll<HTMLElement>(`p.${markerClass}`);
+    const paragraphs = buckets.get(markerClass);
+    if (!paragraphs || paragraphs.length === 0) continue;
     for (const p of paragraphs) {
       const stopEls = Array.from(p.querySelectorAll<HTMLElement>('.docx-tab-stop'));
       if (stopEls.length === 0) continue;
-
       for (const el of stopEls) {
         el.innerHTML = '\u00a0';
         el.style.wordSpacing = '';
       }
+      workItems.push({ p, rawTabs, stopEls });
+    }
+  }
 
-      const pbb = p.getBoundingClientRect();
-      if (pbb.width <= 0) continue;
-      const pcs = getComputedStyle(p);
-      const marginLeft = Number.parseFloat(pcs.marginLeft) || 0;
-      const pOffset = pbb.left + marginLeft;
-      const pWidthPt = pbb.width * pixelToPoint;
+  // 阶段 2：逐段测量并计算每个制表位宽度
+  for (const { p, rawTabs, stopEls } of workItems) {
+    const pbb = p.getBoundingClientRect();
+    if (pbb.width <= 0) continue;
+    const pcs = getComputedStyle(p);
+    const marginLeft = Number.parseFloat(pcs.marginLeft) || 0;
+    const pOffset = pbb.left - marginLeft;
+    const pWidthPt = (pbb.width + marginLeft) * pixelToPoint;
 
-      const tabStops =
-        rawTabs.length > 0
-          ? rawTabs
-              .map((t) => ({
-                pos: Number.parseFloat(t.position) || 0,
-                leader: t.leader ?? 'none',
-                style: t.style ?? 'left',
-              }))
-              .sort((a, b) => a.pos - b.pos)
-          : [{ pos: 0, leader: 'none', style: 'left' }];
+    const tabStops =
+      rawTabs.length > 0
+        ? rawTabs
+            .map((t) => ({
+              pos: Number.parseFloat(t.position) || 0,
+              leader: t.leader ?? 'none',
+              style: t.style ?? 'left',
+            }))
+            .sort((a, b) => a.pos - b.pos)
+        : [{ pos: 0, leader: 'none', style: 'left' }];
 
-      const lastTab = tabStops[tabStops.length - 1];
-      for (let pos = lastTab.pos + defaultSizePt; pos < pWidthPt && tabStops.length < maxTabs; pos += defaultSizePt) {
-        tabStops.push({ pos, leader: 'none', style: 'left' });
+    const lastTab = tabStops[tabStops.length - 1];
+    for (let pos = lastTab.pos + defaultSizePt; pos < pWidthPt && tabStops.length < maxTabs; pos += defaultSizePt) {
+      tabStops.push({ pos, leader: 'none', style: 'left' });
+    }
+
+    for (let idx = 0; idx < stopEls.length; idx += 1) {
+      const elem = stopEls[idx];
+      const ebb = elem.getBoundingClientRect();
+      const left = (ebb.left - pOffset) * pixelToPoint;
+      const tab = tabStops.find((t) => t.style !== 'clear' && t.pos > left);
+      if (!tab) continue;
+
+      let width = 1;
+      if (tab.style === 'right' || tab.style === 'center') {
+        const range = document.createRange();
+        range.setStartAfter(elem);
+        if (idx + 1 < stopEls.length) {
+          range.setEndBefore(stopEls[idx + 1]);
+        } else {
+          range.setEnd(p, p.childNodes.length);
+        }
+        const mul = tab.style === 'center' ? 0.5 : 1;
+        const nextBB = range.getBoundingClientRect();
+        const offset = nextBB.left + mul * nextBB.width - pOffset;
+        width = tab.pos - offset * pixelToPoint;
+      } else {
+        width = tab.pos - left;
       }
 
-      for (let idx = 0; idx < stopEls.length; idx += 1) {
-        const elem = stopEls[idx];
-        const ebb = elem.getBoundingClientRect();
-        const left = (ebb.left - pOffset) * pixelToPoint;
-        const tab = tabStops.find((t) => t.style !== 'clear' && t.pos > left);
-        if (!tab) continue;
-
-        let width = 1;
-        if (tab.style === 'right' || tab.style === 'center') {
-          const range = document.createRange();
-          range.setStartAfter(elem);
-          if (idx + 1 < stopEls.length) {
-            range.setEndBefore(stopEls[idx + 1]);
-          } else {
-            range.setEndAfter(p);
-          }
-          const mul = tab.style === 'center' ? 0.5 : 1;
-          const nextBB = range.getBoundingClientRect();
-          const offset = nextBB.left + mul * nextBB.width - pOffset;
-          width = tab.pos - offset * pixelToPoint;
-        } else {
-          width = tab.pos - left;
-        }
-
-        if (Number.isFinite(width) && width > 0) {
-          elem.style.wordSpacing = `${width.toFixed(1)}pt`;
-        }
+      if (Number.isFinite(width) && width > 0) {
+        elem.style.wordSpacing = `${width.toFixed(1)}pt`;
       }
     }
   }
@@ -713,8 +840,36 @@ export function applyFrameAlignmentsToParagraphs(
   }
 }
 
+function extractFrameAlignmentsFromXmlElement(rootEl: XmlElementLike): Array<FrameXAlign | null> {
+  const alignments: Array<FrameXAlign | null> = [];
+  const walk = (el: XmlElementLike): void => {
+    for (const child of xmlChildElements(el)) {
+      const name = xmlLocalName(child);
+      if (name === 'del' || name === 'moveFrom') continue;
+      if (name === 'AlternateContent') {
+        const branch = xmlFirstChild(child, 'Fallback') ?? xmlFirstChild(child, 'Choice');
+        if (branch) walk(branch);
+        continue;
+      }
+      if (name === 'p') {
+        const pPr = xmlFirstChild(child, 'pPr');
+        const framePr = pPr ? xmlFirstChild(pPr, 'framePr') : null;
+        const xAlign = framePr ? xmlAttr(framePr, ['w:xAlign', 'xAlign']) : null;
+        alignments.push(normalizeFrameXAlign(xAlign));
+        // 段落内若嵌套文本框等子结构，继续向下遍历收集嵌套段落
+        walk(child);
+        continue;
+      }
+      walk(child);
+    }
+  };
+  walk(rootEl);
+  return alignments;
+}
+
 /**
  * 读取页眉/页脚原始 XML 中的 <w:framePr w:xAlign="..."/> 并应用到对应 AST 段落的 text-align。
+ * 优先直接复用内存中已解析的 part._xmlDocument，仅当缺失时回退到 ZIP 字符串读取与正则提取。
  */
 export async function applyHeaderFooterFrameAlignment(doc: any): Promise<void> {
   if (!doc || !Array.isArray(doc.parts)) return;
@@ -722,18 +877,24 @@ export async function applyHeaderFooterFrameAlignment(doc: any): Promise<void> {
   for (const part of doc.parts) {
     const rootType = part?.rootElement?.type;
     if (rootType !== 'footer' && rootType !== 'header') continue;
-    if (!part.path || typeof part._package?.load !== 'function') continue;
 
-    let xmlText: string | null = null;
-    try {
-      xmlText = await part._package.load(part.path, 'string');
-    } catch {
-      continue;
+    let alignments: Array<FrameXAlign | null> | null = null;
+    const xmlRoot = part._xmlDocument?.firstElementChild as XmlElementLike | undefined;
+    if (xmlRoot) {
+      alignments = extractFrameAlignmentsFromXmlElement(xmlRoot);
+    } else if (part.path && typeof part._package?.load === 'function') {
+      let xmlText: string | null = null;
+      try {
+        xmlText = await part._package.load(part.path, 'string');
+      } catch {
+        continue;
+      }
+      if (xmlText) {
+        alignments = extractFrameAlignmentsFromXml(xmlText);
+      }
     }
-    if (!xmlText) continue;
 
-    const alignments = extractFrameAlignmentsFromXml(xmlText);
-    if (!alignments.some(Boolean)) continue;
+    if (!alignments || !alignments.some(Boolean)) continue;
 
     const paragraphs: Array<Record<string, any>> = [];
     collectAstParagraphs(part.rootElement, paragraphs, new WeakSet());

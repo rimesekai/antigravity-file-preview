@@ -52,6 +52,8 @@ const PRESET_CLASSES: readonly string[] = [
 
 let svgDefs: SVGDefsElement | null = null;
 let idCounter = 0;
+let sharedCanvas: HTMLCanvasElement | null = null;
+let sharedCtx: CanvasRenderingContext2D | null = null;
 
 /**
  * 仅在 Chromium/Blink 引擎启用 SVG backdrop-filter 位移映射（Safari/Firefox 暂不支持 url() 作为 backdrop-filter）。
@@ -160,10 +162,15 @@ function buildDisplacementMap(
   const w = Math.max(24, Math.round(width * mapScale));
   const h = Math.max(24, Math.round(height * mapScale));
 
-  const canvas = document.createElement('canvas');
+  if (!sharedCanvas) {
+    sharedCanvas = document.createElement('canvas');
+    sharedCtx = sharedCanvas.getContext('2d');
+  }
+  const canvas = sharedCanvas;
   canvas.width = w;
   canvas.height = h;
-  const ctx = canvas.getContext('2d');
+  const ctx = sharedCtx ?? canvas.getContext('2d');
+  sharedCtx = ctx;
   if (!ctx) {
     return { dataUrl: '', scale: 0 };
   }
@@ -236,11 +243,35 @@ function upsertSvgFilter(
 ): void {
   const defs = ensureSvgHost();
   let filter = document.getElementById(filterId) as SVGFilterElement | null;
+  const disp = clamp(dispersion || 0, 0, 0.35);
+  const mode = disp > 0.01 ? 'rgb' : 'mono';
+  const scaleR = (scale * (1 + disp)).toFixed(2);
+  const scaleG = scale.toFixed(2);
+  const scaleB = (scale * (1 - disp)).toFixed(2);
+
+  if (filter && filter.dataset.dispMode === mode) {
+    const feImg = filter.querySelector('feImage');
+    const dispMaps = filter.querySelectorAll('feDisplacementMap');
+    if (feImg && ((mode === 'rgb' && dispMaps.length === 3) || (mode === 'mono' && dispMaps.length === 1))) {
+      feImg.setAttribute('href', mapUrl);
+      feImg.setAttributeNS(XLINK_NS, 'xlink:href', mapUrl);
+      if (mode === 'rgb') {
+        dispMaps[0].setAttribute('scale', scaleR);
+        dispMaps[1].setAttribute('scale', scaleG);
+        dispMaps[2].setAttribute('scale', scaleB);
+      } else {
+        dispMaps[0].setAttribute('scale', scaleG);
+      }
+      return;
+    }
+  }
+
   if (!filter) {
     filter = svgEl('filter', { id: filterId });
     defs.appendChild(filter);
   }
 
+  filter.dataset.dispMode = mode;
   filter.setAttribute('x', '0%');
   filter.setAttribute('y', '0%');
   filter.setAttribute('width', '100%');
@@ -260,11 +291,6 @@ function upsertSvgFilter(
   });
   feImg.setAttributeNS(XLINK_NS, 'xlink:href', mapUrl);
   filter.appendChild(feImg);
-
-  const disp = clamp(dispersion || 0, 0, 0.35);
-  const scaleR = (scale * (1 + disp)).toFixed(2);
-  const scaleG = scale.toFixed(2);
-  const scaleB = (scale * (1 - disp)).toFixed(2);
 
   if (disp > 0.01) {
     filter.appendChild(
@@ -359,6 +385,7 @@ function clearElementOpticalFilter(el: HTMLElement, meta?: TrackedGlassMeta): vo
   el.dataset.glassHover = 'false';
   el.dataset.glassPressed = 'false';
   if (meta) {
+    document.getElementById(meta.filterId)?.remove();
     meta.lastKey = '';
   }
 }
@@ -386,15 +413,15 @@ export function refreshLiquidGlass(el: HTMLElement): void {
     ? rawRadius
     : Math.min(rect.width, rect.height) * 0.5;
 
-  const w = Math.round(rect.width);
-  const h = Math.round(rect.height);
+  const w = Math.max(20, Math.round(rect.width / 4) * 4);
+  const h = Math.max(20, Math.round(rect.height / 4) * 4);
   const key = `${w}x${h}:${Math.round(radius)}:${meta.opts.bevel}:${meta.opts.refraction}:${meta.opts.dispersion}:${meta.opts.lens}`;
   if (meta.lastKey === key) return;
-  meta.lastKey = key;
 
   const { dataUrl, scale } = buildDisplacementMap(w, h, radius, meta.opts);
   if (!dataUrl || scale <= 0) return;
   upsertSvgFilter(meta.filterId, dataUrl, scale, meta.opts.dispersion);
+  meta.lastKey = key;
   el.style.setProperty('--fc-lg-filter', `url(#${meta.filterId})`);
 }
 
@@ -407,50 +434,107 @@ export function refreshAllLiquidGlass(): void {
   }
 }
 
+const RESIZE_DEBOUNCE_MS = 48;
+const pendingResizeEls = new Set<HTMLElement>();
+let resizeDebounceTimer: number | null = null;
+let resizeRafId = 0;
+
+function flushPendingResizes(): void {
+  resizeRafId = 0;
+  const targets = Array.from(pendingResizeEls);
+  pendingResizeEls.clear();
+  for (const el of targets) {
+    refreshLiquidGlass(el);
+  }
+}
+
+function schedulePendingResizes(): void {
+  if (resizeDebounceTimer !== null) {
+    window.clearTimeout(resizeDebounceTimer);
+  }
+  resizeDebounceTimer = window.setTimeout(() => {
+    resizeDebounceTimer = null;
+    if (resizeRafId === 0) {
+      resizeRafId = requestAnimationFrame(flushPendingResizes);
+    }
+  }, RESIZE_DEBOUNCE_MS);
+}
+
 const resizeObserver =
   typeof ResizeObserver !== 'undefined'
     ? new ResizeObserver((entries) => {
         for (const entry of entries) {
-          refreshLiquidGlass(entry.target as HTMLElement);
+          pendingResizeEls.add(entry.target as HTMLElement);
         }
+        schedulePendingResizes();
       })
     : null;
 
 function bindGlowPointer(el: HTMLElement): () => void {
-  const updatePoint = (e: PointerEvent) => {
+  let cachedRect: DOMRect | null = null;
+  let moveRafId = 0;
+  let pendingX = 0;
+  let pendingY = 0;
+
+  const applyPoint = (clientX: number, clientY: number) => {
     if (reducedMotionMedia?.matches || !isLiquidGlassEnabled()) return;
-    const r = el.getBoundingClientRect();
-    el.style.setProperty('--fc-gx', `${(e.clientX - r.left).toFixed(1)}px`);
-    el.style.setProperty('--fc-gy', `${(e.clientY - r.top).toFixed(1)}px`);
+    const r = cachedRect ?? el.getBoundingClientRect();
+    cachedRect = r;
+    el.style.setProperty('--fc-gx', `${(clientX - r.left).toFixed(1)}px`);
+    el.style.setProperty('--fc-gy', `${(clientY - r.top).toFixed(1)}px`);
+  };
+
+  const cancelMoveRaf = () => {
+    if (moveRafId !== 0) {
+      cancelAnimationFrame(moveRafId);
+      moveRafId = 0;
+    }
   };
 
   const onEnter = (e: PointerEvent) => {
     if (reducedMotionMedia?.matches || !isLiquidGlassEnabled()) return;
-    updatePoint(e);
+    cachedRect = el.getBoundingClientRect();
+    applyPoint(e.clientX, e.clientY);
     el.dataset.glassHover = 'true';
   };
-  const onMove = (e: PointerEvent) => updatePoint(e);
+  const onMove = (e: PointerEvent) => {
+    if (reducedMotionMedia?.matches || !isLiquidGlassEnabled()) return;
+    pendingX = e.clientX;
+    pendingY = e.clientY;
+    if (moveRafId === 0) {
+      moveRafId = requestAnimationFrame(() => {
+        moveRafId = 0;
+        applyPoint(pendingX, pendingY);
+      });
+    }
+  };
   const onDown = (e: PointerEvent) => {
     if (reducedMotionMedia?.matches || !isLiquidGlassEnabled()) return;
-    updatePoint(e);
+    cachedRect = el.getBoundingClientRect();
+    applyPoint(e.clientX, e.clientY);
     el.dataset.glassPressed = 'true';
   };
   const onUp = () => {
     el.dataset.glassPressed = 'false';
   };
   const onLeave = () => {
+    cancelMoveRaf();
+    cachedRect = null;
     el.dataset.glassHover = 'false';
     el.dataset.glassPressed = 'false';
   };
 
-  el.addEventListener('pointerenter', onEnter);
-  el.addEventListener('pointermove', onMove);
-  el.addEventListener('pointerdown', onDown);
-  el.addEventListener('pointerup', onUp);
-  el.addEventListener('pointerleave', onLeave);
-  el.addEventListener('pointercancel', onLeave);
+  const passiveOpts: AddEventListenerOptions = { passive: true };
+  el.addEventListener('pointerenter', onEnter, passiveOpts);
+  el.addEventListener('pointermove', onMove, passiveOpts);
+  el.addEventListener('pointerdown', onDown, passiveOpts);
+  el.addEventListener('pointerup', onUp, passiveOpts);
+  el.addEventListener('pointerleave', onLeave, passiveOpts);
+  el.addEventListener('pointercancel', onLeave, passiveOpts);
 
   return () => {
+    cancelMoveRaf();
+    cachedRect = null;
     el.removeEventListener('pointerenter', onEnter);
     el.removeEventListener('pointermove', onMove);
     el.removeEventListener('pointerdown', onDown);
@@ -499,10 +583,9 @@ export function attachLiquidGlass(
   return () => {
     const current = trackedElements.get(el);
     if (!current) return;
+    pendingResizeEls.delete(el);
     current.cleanupPointer();
     resizeObserver?.unobserve(el);
-    const filterEl = document.getElementById(current.filterId);
-    filterEl?.remove();
     clearElementOpticalFilter(el, current);
     trackedElements.delete(el);
   };

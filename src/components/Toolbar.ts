@@ -1,14 +1,13 @@
-import type {
-  HtmlPreviewMode,
-  ImageBackgroundMode,
-  PptLayoutMode,
-  PreviewKind,
-  PreviewStateInfo,
+import {
+  LARGE_PDF_THRESHOLD_BYTES,
+  type HtmlPreviewMode,
+  type ImageBackgroundMode,
+  type PptLayoutMode,
+  type PreviewKind,
+  type PreviewStateInfo,
 } from '../types/preview';
-import type { ThemePreference } from '../services/themeSync';
 import { formatKindBadge } from '../utils/fileMeta';
 import {
-  type LocalePreference,
   onLocaleChange,
   tr,
 } from '../utils/i18n';
@@ -19,8 +18,6 @@ import {
   isImeComposing,
   renderTruncatableFileName,
 } from '../utils/uiHelpers';
-
-const LARGE_PDF_THRESHOLD_BYTES = 20 * 1024 * 1024;
 
 export interface ToolbarFileMeta {
   name: string;
@@ -39,8 +36,6 @@ export interface ToolbarRenderState {
   hasError: boolean;
   autoRefresh: boolean;
   drawerOpen: boolean;
-  themePreference?: ThemePreference;
-  localePreference?: LocalePreference;
 }
 
 export interface ToolbarCallbacks {
@@ -50,7 +45,6 @@ export interface ToolbarCallbacks {
   onToggleAutoRefresh: () => void;
   onCycleTheme?: () => void;
   onOpenAppearance?: (anchorEl: HTMLElement) => void;
-  onCycleLocale?: () => void;
   onZoomChange: (zoom: number | 'fit') => void;
   onPrevPage: () => void;
   onNextPage: () => void;
@@ -85,14 +79,18 @@ function stepZoom(
   max = 2.0,
   steps = ZOOM_STEPS,
 ): number {
-  const normalized = clampZoom(current || 1.0, min, max);
+  const raw = Number.isFinite(current) && current > 0 ? current : 1.0;
+  const eps = 0.005;
   if (direction > 0) {
-    const next = steps.find((step) => step > normalized + 0.02);
-    return next ?? clampZoom(normalized + 0.15, min, max);
+    const next = steps.find((step) => step > raw + eps);
+    return clampZoom(next ?? raw + 0.15, min, max);
   }
-  const reversed = [...steps].reverse();
-  const prev = reversed.find((step) => step < normalized - 0.02);
-  return prev ?? clampZoom(normalized - 0.15, min, max);
+  for (let i = steps.length - 1; i >= 0; i--) {
+    if (steps[i] < raw - eps) {
+      return clampZoom(steps[i], min, max);
+    }
+  }
+  return clampZoom(raw - 0.15, min, max);
 }
 
 /**
@@ -403,6 +401,8 @@ export function createToolbar(
   pageInput.min = '1';
   pageInput.className = 'fp-page-input fc-tabular';
 
+  let skipNextPageChange = false;
+
   const commitPageInput = () => {
     const total = latestState.preview?.totalPages ?? 1;
     const raw = Number.parseInt(pageInput.value, 10);
@@ -419,11 +419,22 @@ export function createToolbar(
     if (e.key === 'Enter') {
       e.preventDefault();
       if (isImeComposing(e)) return;
+      skipNextPageChange = true;
       commitPageInput();
       pageInput.blur();
+      skipNextPageChange = false;
     }
   });
-  pageInput.addEventListener('change', commitPageInput);
+  pageInput.addEventListener('input', () => {
+    skipNextPageChange = false;
+  });
+  pageInput.addEventListener('change', () => {
+    if (skipNextPageChange) {
+      skipNextPageChange = false;
+      return;
+    }
+    commitPageInput();
+  });
 
   const pageTotalEl = document.createElement('span');
   pageTotalEl.className = 'fp-page-total fc-tabular';
@@ -689,11 +700,14 @@ export function createToolbar(
   root.append(primaryRow, secondaryRow);
   container.appendChild(root);
 
-  const stopPrimaryRoving = attachToolbarRovingFocus(primaryRow);
-  const stopSecondaryRoving = attachToolbarRovingFocus(secondaryRow);
+  const primaryRoving = attachToolbarRovingFocus(primaryRow);
+  const secondaryRoving = attachToolbarRovingFocus(secondaryRow);
   const pptLayoutIndicator = attachSegmentedIndicator(pptLayoutSeg);
   const htmlModeIndicator = attachSegmentedIndicator(htmlModeSeg);
   const imageBgIndicator = attachSegmentedIndicator(imageBgSeg);
+
+  let lastFileName: string | null = null;
+  let lastSecondaryGroupKey = '';
 
   function setButtonAriaDisabled(btn: HTMLButtonElement, disabled: boolean): void {
     btn.setAttribute('aria-disabled', String(disabled));
@@ -931,6 +945,7 @@ export function createToolbar(
   applyStaticLocaleText();
   const stopLocaleSync = onLocaleChange(() => {
     applyStaticLocaleText();
+    lastFileName = null;
     if (latestState.visible) {
       update(latestState);
     }
@@ -938,13 +953,18 @@ export function createToolbar(
 
   function update(state: ToolbarRenderState): void {
     const wasVisible = !root.hidden;
+    const wasSecondaryVisible = !secondaryRow.hidden;
     latestState = state;
     root.hidden = !state.visible;
     if (!state.visible) {
+      lastSecondaryGroupKey = '';
       return;
     }
 
-    applyStaticLocaleText();
+    if (!wasVisible) {
+      primaryRoving.sync();
+    }
+
     drawerBtn.setAttribute('aria-expanded', String(state.drawerOpen));
     drawerBtn.classList.toggle('is-active', state.drawerOpen);
 
@@ -953,7 +973,10 @@ export function createToolbar(
       fileBadge.hidden = false;
       fileBadge.dataset.kind = file.kind;
       fileBadge.textContent = formatKindBadge(file.kind, file.ext);
-      renderTruncatableFileName(fileNameEl, file.name);
+      if (lastFileName !== file.name) {
+        lastFileName = file.name;
+        renderTruncatableFileName(fileNameEl, file.name);
+      }
       fileNameEl.title = file.isLocalDrop
         ? tr(`${file.name}（本地拖拽文件）`, `${file.name} (Local dropped file)`)
         : file.path;
@@ -966,7 +989,10 @@ export function createToolbar(
       fileBadge.hidden = true;
       delete fileBadge.dataset.kind;
       fileBadge.textContent = '';
-      fileNameEl.textContent = tr('未选择文件', 'No file selected');
+      if (lastFileName !== '') {
+        lastFileName = '';
+        fileNameEl.textContent = tr('未选择文件', 'No file selected');
+      }
       fileNameEl.title = '';
       largePdfBadge.hidden = true;
       dropTag.hidden = true;
@@ -994,6 +1020,7 @@ export function createToolbar(
       wordGroup.hidden = true;
       htmlGroup.hidden = true;
       imageGroup.hidden = true;
+      lastSecondaryGroupKey = '';
       return;
     }
 
@@ -1024,6 +1051,12 @@ export function createToolbar(
       if (!wasVisible || !wasHtmlVisible) {
         htmlModeIndicator.update(true);
       }
+    }
+
+    const secondaryGroupKey = `${file.kind}:${isPaged && file.kind !== 'excel' ? 'full' : 'compact'}`;
+    if (!wasVisible || !wasSecondaryVisible || lastSecondaryGroupKey !== secondaryGroupKey) {
+      lastSecondaryGroupKey = secondaryGroupKey;
+      secondaryRoving.sync();
     }
   }
 
@@ -1056,8 +1089,8 @@ export function createToolbar(
 
   function destroy(): void {
     stopLocaleSync();
-    stopPrimaryRoving();
-    stopSecondaryRoving();
+    primaryRoving.destroy();
+    secondaryRoving.destroy();
     pptLayoutIndicator.destroy();
     htmlModeIndicator.destroy();
     imageBgIndicator.destroy();

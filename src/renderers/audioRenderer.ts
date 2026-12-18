@@ -6,25 +6,7 @@ import {
 } from '../types/preview';
 import { onLocaleChange, tr } from '../utils/i18n';
 import { createIcon } from '../utils/icons';
-
-function formatFileSize(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
-  const total = Math.floor(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = String(m).padStart(2, '0');
-  const ss = String(s).padStart(2, '0');
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-}
+import { formatDuration, formatFileSize } from '../utils/rendererCommon';
 
 /**
  * 创建音频流式播放器（支持 MP3 / WAV / M4A / OGG / FLAC，基于 HTTP Range 206 按需分片播放）。
@@ -38,20 +20,29 @@ export function createAudioRenderer(): PreviewRenderer {
   let timeEl: HTMLElement | null = null;
   let metaGroupEl: HTMLElement | null = null;
   let errorEl: HTMLElement | null = null;
-  let stateCb: ((info: PreviewStateInfo) => void) | null = null;
+  const stateListeners = new Set<(info: PreviewStateInfo) => void>();
   let activeObjectUrl: string | null = null;
   let currentName = '';
   let currentExt = '';
   let currentSize: number | undefined;
   let playbackRate = 1;
   let loopEnabled = false;
+  let destroyed = false;
+  let hasLoadError = false;
   let stopLocaleSync: (() => void) | null = null;
 
   const emitState = () => {
-    stateCb?.({
+    const info: PreviewStateInfo = {
       kind: 'audio',
       fileSize: currentSize,
-    });
+    };
+    for (const cb of stateListeners) {
+      try {
+        cb(info);
+      } catch (err) {
+        console.error('[audioRenderer] state listener error:', err);
+      }
+    }
   };
 
   const revokeObjectUrl = () => {
@@ -61,8 +52,19 @@ export function createAudioRenderer(): PreviewRenderer {
     }
   };
 
+  const resetAudioElement = () => {
+    if (!audioEl) return;
+    audioEl.pause();
+    audioEl.removeAttribute('src');
+    audioEl.load();
+  };
+
   const updateTimeDisplay = () => {
-    if (!timeEl || !audioEl) return;
+    if (destroyed || !timeEl || !audioEl) return;
+    if (hasLoadError) {
+      timeEl.textContent = '--:-- / --:--';
+      return;
+    }
     const current = Number.isFinite(audioEl.currentTime) ? audioEl.currentTime : 0;
     const duration = Number.isFinite(audioEl.duration) && audioEl.duration > 0 ? audioEl.duration : 0;
     timeEl.textContent = duration > 0
@@ -73,7 +75,7 @@ export function createAudioRenderer(): PreviewRenderer {
   const updateMetaText = () => {
     if (!metaGroupEl) return;
     const parts: string[] = [];
-    if (audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
+    if (!hasLoadError && audioEl && Number.isFinite(audioEl.duration) && audioEl.duration > 0) {
       parts.push(tr(`时长 ${formatDuration(audioEl.duration)}`, `Duration ${formatDuration(audioEl.duration)}`));
     }
     const sizeText = formatFileSize(currentSize);
@@ -86,12 +88,43 @@ export function createAudioRenderer(): PreviewRenderer {
     if (currentSize && currentSize > LARGE_PDF_THRESHOLD_BYTES) {
       parts.push(tr('HTTP Range 分片流式播放', 'HTTP Range streaming'));
     }
-    metaGroupEl.textContent = parts.join('  ·  ') || tr('正在加载音频元数据...', 'Loading audio metadata...');
+    if (hasLoadError) {
+      parts.push(tr('解码失败', 'Decode failed'));
+    }
+    metaGroupEl.textContent =
+      parts.join('  ·  ') ||
+      (hasLoadError
+        ? tr('音频解码失败', 'Failed to decode audio')
+        : tr('正在加载音频元数据...', 'Loading audio metadata...'));
+  };
+
+  const cleanupMounted = () => {
+    stopLocaleSync?.();
+    stopLocaleSync = null;
+    if (audioEl) {
+      resetAudioElement();
+      audioEl = null;
+    }
+    if (rootEl) {
+      rootEl.remove();
+      rootEl = null;
+    }
+    artEl = null;
+    titleEl = null;
+    timeEl = null;
+    metaGroupEl = null;
+    errorEl = null;
   };
 
   return {
     mount(target: HTMLElement) {
+      destroyed = true;
+      cleanupMounted();
+      revokeObjectUrl();
+      destroyed = false;
+      hasLoadError = false;
       container = target;
+      container.innerHTML = '';
       rootEl = document.createElement('div');
       rootEl.className = 'fp-audio-root';
 
@@ -174,6 +207,8 @@ export function createAudioRenderer(): PreviewRenderer {
       audioEl.preload = 'metadata';
 
       audioEl.addEventListener('loadedmetadata', () => {
+        if (destroyed) return;
+        hasLoadError = false;
         if (audioEl) {
           audioEl.playbackRate = playbackRate;
           audioEl.loop = loopEnabled;
@@ -184,16 +219,32 @@ export function createAudioRenderer(): PreviewRenderer {
         updateTimeDisplay();
         updateMetaText();
       });
-      audioEl.addEventListener('timeupdate', updateTimeDisplay);
-      audioEl.addEventListener('play', () => artEl?.classList.add('is-playing'));
-      audioEl.addEventListener('pause', () => artEl?.classList.remove('is-playing'));
-      audioEl.addEventListener('ended', () => artEl?.classList.remove('is-playing'));
+      audioEl.addEventListener('timeupdate', () => {
+        if (destroyed) return;
+        updateTimeDisplay();
+      });
+      audioEl.addEventListener('play', () => {
+        if (destroyed) return;
+        artEl?.classList.add('is-playing');
+      });
+      audioEl.addEventListener('pause', () => {
+        if (destroyed) return;
+        artEl?.classList.remove('is-playing');
+      });
+      audioEl.addEventListener('ended', () => {
+        if (destroyed) return;
+        artEl?.classList.remove('is-playing');
+      });
       audioEl.addEventListener('error', () => {
+        if (destroyed) return;
+        hasLoadError = true;
         artEl?.classList.remove('is-playing');
         if (errorEl && audioEl) {
           errorEl.hidden = false;
           audioEl.hidden = true;
         }
+        updateTimeDisplay();
+        updateMetaText();
       });
 
       errorEl = document.createElement('div');
@@ -233,19 +284,38 @@ export function createAudioRenderer(): PreviewRenderer {
       objectUrl: string | null,
       meta: { name: string; path: string; ext: string; size?: number },
     ) {
-      if (!audioEl || !rootEl) return;
+      if (destroyed || !audioEl || !rootEl) {
+        if (objectUrl && objectUrl !== activeObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        return;
+      }
 
-      revokeObjectUrl();
+      const prevObjectUrl = activeObjectUrl;
+      const src = mountInfo?.url ?? objectUrl;
+      if (!src) {
+        hasLoadError = true;
+        artEl?.classList.remove('is-playing');
+        resetAudioElement();
+        revokeObjectUrl();
+        if (objectUrl && objectUrl !== prevObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        currentName = meta.name;
+        currentExt = meta.ext;
+        currentSize = mountInfo?.size ?? meta.size;
+        updateTimeDisplay();
+        updateMetaText();
+        throw new Error(tr('缺少可用的音频流地址', 'Missing available audio stream URL.'));
+      }
+
+      hasLoadError = false;
       currentName = meta.name;
       currentExt = meta.ext;
       currentSize = mountInfo?.size ?? meta.size;
-      if (objectUrl) {
-        activeObjectUrl = objectUrl;
-      }
-
-      const src = mountInfo?.url ?? objectUrl;
-      if (!src) {
-        throw new Error(tr('缺少可用的音频流地址', 'Missing available audio stream URL.'));
+      activeObjectUrl = objectUrl ?? null;
+      if (prevObjectUrl && prevObjectUrl !== activeObjectUrl) {
+        URL.revokeObjectURL(prevObjectUrl);
       }
 
       if (titleEl) {
@@ -267,30 +337,19 @@ export function createAudioRenderer(): PreviewRenderer {
     },
 
     onStateChange(cb) {
-      stateCb = cb;
+      stateListeners.add(cb);
     },
 
     destroy() {
-      stopLocaleSync?.();
-      stopLocaleSync = null;
-      if (audioEl) {
-        audioEl.pause();
-        audioEl.removeAttribute('src');
-        audioEl.load();
-        audioEl = null;
-      }
+      destroyed = true;
+      hasLoadError = false;
+      cleanupMounted();
       revokeObjectUrl();
-      if (rootEl) {
-        rootEl.remove();
-        rootEl = null;
-      }
-      artEl = null;
-      titleEl = null;
-      timeEl = null;
-      metaGroupEl = null;
-      errorEl = null;
       container = null;
-      stateCb = null;
+      currentName = '';
+      currentExt = '';
+      currentSize = undefined;
+      stateListeners.clear();
     },
   };
 }

@@ -5,24 +5,7 @@ import {
   type VideoMountInfo,
 } from '../types/preview';
 import { onLocaleChange, tr } from '../utils/i18n';
-
-function formatFileSize(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
-function formatDuration(seconds: number): string {
-  if (!Number.isFinite(seconds) || seconds < 0) return '00:00';
-  const total = Math.floor(seconds);
-  const h = Math.floor(total / 3600);
-  const m = Math.floor((total % 3600) / 60);
-  const s = total % 60;
-  const mm = String(m).padStart(2, '0');
-  const ss = String(s).padStart(2, '0');
-  return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
-}
+import { formatDuration, formatFileSize } from '../utils/rendererCommon';
 
 /**
  * 创建 MP4 视频流式播放器（基于独立端口 HTTP Range 206 按需分片播放，支持 20MB 以上大视频）。
@@ -33,18 +16,28 @@ export function createVideoRenderer(): PreviewRenderer {
   let videoEl: HTMLVideoElement | null = null;
   let metaGroupEl: HTMLElement | null = null;
   let errorEl: HTMLElement | null = null;
-  let stateCb: ((info: PreviewStateInfo) => void) | null = null;
+  const stateListeners = new Set<(info: PreviewStateInfo) => void>();
   let activeObjectUrl: string | null = null;
+  let currentExt = '';
   let currentSize: number | undefined;
   let playbackRate = 1;
   let loopEnabled = false;
+  let destroyed = false;
+  let hasLoadError = false;
   let stopLocaleSync: (() => void) | null = null;
 
   const emitState = () => {
-    stateCb?.({
+    const info: PreviewStateInfo = {
       kind: 'mp4',
       fileSize: currentSize,
-    });
+    };
+    for (const cb of stateListeners) {
+      try {
+        cb(info);
+      } catch (err) {
+        console.error('[videoRenderer] state listener error:', err);
+      }
+    }
   };
 
   const revokeObjectUrl = () => {
@@ -54,28 +47,66 @@ export function createVideoRenderer(): PreviewRenderer {
     }
   };
 
+  const resetVideoElement = () => {
+    if (!videoEl) return;
+    videoEl.pause();
+    videoEl.removeAttribute('src');
+    videoEl.load();
+  };
+
   const updateMetaText = () => {
     if (!metaGroupEl) return;
     const parts: string[] = [];
-    if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+    if (!hasLoadError && videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
       parts.push(`${videoEl.videoWidth} × ${videoEl.videoHeight}`);
     }
-    if (videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
+    if (!hasLoadError && videoEl && Number.isFinite(videoEl.duration) && videoEl.duration > 0) {
       parts.push(tr(`时长 ${formatDuration(videoEl.duration)}`, `Duration ${formatDuration(videoEl.duration)}`));
     }
     const sizeText = formatFileSize(currentSize);
     if (sizeText) {
       parts.push(tr(`体积 ${sizeText}`, `Size ${sizeText}`));
     }
+    if (currentExt) {
+      parts.push(currentExt.replace(/^\./, '').toUpperCase());
+    }
     if (currentSize && currentSize > LARGE_PDF_THRESHOLD_BYTES) {
       parts.push(tr('HTTP Range 分片流式播放', 'HTTP Range streaming'));
     }
-    metaGroupEl.textContent = parts.join('  ·  ') || tr('正在加载视频元数据...', 'Loading video metadata...');
+    if (hasLoadError) {
+      parts.push(tr('解码失败', 'Decode failed'));
+    }
+    metaGroupEl.textContent =
+      parts.join('  ·  ') ||
+      (hasLoadError
+        ? tr('视频解码失败', 'Failed to decode video')
+        : tr('正在加载视频元数据...', 'Loading video metadata...'));
+  };
+
+  const cleanupMounted = () => {
+    stopLocaleSync?.();
+    stopLocaleSync = null;
+    if (videoEl) {
+      resetVideoElement();
+      videoEl = null;
+    }
+    if (rootEl) {
+      rootEl.remove();
+      rootEl = null;
+    }
+    metaGroupEl = null;
+    errorEl = null;
   };
 
   return {
     mount(target: HTMLElement) {
+      destroyed = true;
+      cleanupMounted();
+      revokeObjectUrl();
+      destroyed = false;
+      hasLoadError = false;
       container = target;
+      container.innerHTML = '';
       rootEl = document.createElement('div');
       rootEl.className = 'fp-video-root';
 
@@ -134,6 +165,8 @@ export function createVideoRenderer(): PreviewRenderer {
       videoEl.preload = 'metadata';
       videoEl.playsInline = true;
       videoEl.addEventListener('loadedmetadata', () => {
+        if (destroyed) return;
+        hasLoadError = false;
         if (videoEl) {
           videoEl.playbackRate = playbackRate;
           videoEl.loop = loopEnabled;
@@ -144,10 +177,13 @@ export function createVideoRenderer(): PreviewRenderer {
         updateMetaText();
       });
       videoEl.addEventListener('error', () => {
+        if (destroyed) return;
+        hasLoadError = true;
         if (errorEl && videoEl) {
           errorEl.hidden = false;
           videoEl.hidden = true;
         }
+        updateMetaText();
       });
 
       errorEl = document.createElement('div');
@@ -180,17 +216,34 @@ export function createVideoRenderer(): PreviewRenderer {
       objectUrl: string | null,
       meta: { name: string; path: string; ext: string; size?: number },
     ) {
-      if (!videoEl || !rootEl) return;
-
-      revokeObjectUrl();
-      currentSize = mountInfo?.size ?? meta.size;
-      if (objectUrl) {
-        activeObjectUrl = objectUrl;
+      if (destroyed || !videoEl || !rootEl) {
+        if (objectUrl && objectUrl !== activeObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        return;
       }
 
+      const prevObjectUrl = activeObjectUrl;
       const src = mountInfo?.url ?? objectUrl;
       if (!src) {
+        hasLoadError = true;
+        resetVideoElement();
+        revokeObjectUrl();
+        if (objectUrl && objectUrl !== prevObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        currentExt = meta.ext;
+        currentSize = mountInfo?.size ?? meta.size;
+        updateMetaText();
         throw new Error(tr('缺少可用的视频流地址', 'Missing available video stream URL.'));
+      }
+
+      hasLoadError = false;
+      currentExt = meta.ext;
+      currentSize = mountInfo?.size ?? meta.size;
+      activeObjectUrl = objectUrl ?? null;
+      if (prevObjectUrl && prevObjectUrl !== activeObjectUrl) {
+        URL.revokeObjectURL(prevObjectUrl);
       }
 
       if (errorEl) errorEl.hidden = true;
@@ -202,27 +255,18 @@ export function createVideoRenderer(): PreviewRenderer {
     },
 
     onStateChange(cb) {
-      stateCb = cb;
+      stateListeners.add(cb);
     },
 
     destroy() {
-      stopLocaleSync?.();
-      stopLocaleSync = null;
-      if (videoEl) {
-        videoEl.pause();
-        videoEl.removeAttribute('src');
-        videoEl.load();
-        videoEl = null;
-      }
+      destroyed = true;
+      hasLoadError = false;
+      cleanupMounted();
       revokeObjectUrl();
-      if (rootEl) {
-        rootEl.remove();
-        rootEl = null;
-      }
-      metaGroupEl = null;
-      errorEl = null;
       container = null;
-      stateCb = null;
+      currentExt = '';
+      currentSize = undefined;
+      stateListeners.clear();
     },
   };
 }

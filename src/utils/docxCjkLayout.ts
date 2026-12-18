@@ -1,3 +1,15 @@
+import {
+  measurePointToPixel,
+  xmlAttr,
+  xmlChildElements,
+  xmlFirstChild,
+  xmlLocalName,
+  type XmlAttrLike,
+  type XmlElementLike,
+} from './docxDomUtils';
+
+export type { XmlAttrLike, XmlElementLike };
+
 export const DOCX_CJK_PARA_CLASS_PREFIX = 'fp-cjk-p-';
 
 const DEFAULT_FONT_SIZE_PT = 10.5;
@@ -40,18 +52,6 @@ export interface DocxCjkLayoutContext {
   patches: Map<string, DocxCjkParagraphPatch>;
 }
 
-export interface XmlAttrLike {
-  localName: string;
-  value: string;
-}
-
-export interface XmlElementLike {
-  localName: string;
-  nodeType?: number;
-  childNodes: ArrayLike<any>;
-  attributes: ArrayLike<XmlAttrLike>;
-}
-
 interface ParsedStyleLayout {
   id: string;
   isDefault: boolean;
@@ -66,49 +66,6 @@ interface ParsedStylesRegistry {
   docDefaultFontSizePt?: number;
   defaultParagraphStyleId?: string;
   stylesById: Map<string, ParsedStyleLayout>;
-}
-
-function getXmlAttr(elem: XmlElementLike, localName: string): string | null {
-  const attrs = elem.attributes;
-  if (!attrs) return null;
-  for (let i = 0; i < attrs.length; i += 1) {
-    const a = attrs[i];
-    if (a && a.localName === localName) {
-      return a.value;
-    }
-  }
-  return null;
-}
-
-function getXmlChildElements(elem: XmlElementLike, localName?: string): XmlElementLike[] {
-  const result: XmlElementLike[] = [];
-  const children = elem.childNodes;
-  if (!children) return result;
-  for (let i = 0; i < children.length; i += 1) {
-    const c = children[i];
-    if (!c || typeof c !== 'object') continue;
-    // Node.ELEMENT_NODE === 1；测试 mock 允许省略 nodeType
-    if (c.nodeType !== undefined && c.nodeType !== 1) continue;
-    if (!c.localName) continue;
-    if (localName === undefined || c.localName === localName) {
-      result.push(c as XmlElementLike);
-    }
-  }
-  return result;
-}
-
-function getXmlFirstChild(elem: XmlElementLike, localName: string): XmlElementLike | null {
-  const children = elem.childNodes;
-  if (!children) return null;
-  for (let i = 0; i < children.length; i += 1) {
-    const c = children[i];
-    if (!c || typeof c !== 'object') continue;
-    if (c.nodeType !== undefined && c.nodeType !== 1) continue;
-    if (c.localName === localName) {
-      return c as XmlElementLike;
-    }
-  }
-  return null;
 }
 
 function parseNumberValue(raw: string | null | undefined): number | null {
@@ -248,30 +205,30 @@ export function parseSpacingAttributes(
 
 function parseRunFontSizePt(rPrElem: XmlElementLike | null): number | undefined {
   if (!rPrElem) return undefined;
-  const szElem = getXmlFirstChild(rPrElem, 'sz');
+  const szElem = xmlFirstChild(rPrElem, 'sz');
   if (!szElem) return undefined;
-  const val = parseNumberValue(getXmlAttr(szElem, 'val'));
+  const val = parseNumberValue(xmlAttr(szElem, 'val'));
   if (val === null || val <= 0) return undefined;
   return val / 2;
 }
 
 function parseNumberingRef(pPrElem: XmlElementLike): { id: string; level: number } | undefined {
-  const numPr = getXmlFirstChild(pPrElem, 'numPr');
+  const numPr = xmlFirstChild(pPrElem, 'numPr');
   if (!numPr) return undefined;
-  const numIdEl = getXmlFirstChild(numPr, 'numId');
-  const id = numIdEl ? getXmlAttr(numIdEl, 'val') : null;
+  const numIdEl = xmlFirstChild(numPr, 'numId');
+  const id = numIdEl ? xmlAttr(numIdEl, 'val') : null;
   if (!id || id === '0') return undefined;
-  const ilvlEl = getXmlFirstChild(numPr, 'ilvl');
-  const parsedLevel = ilvlEl ? parseNumberValue(getXmlAttr(ilvlEl, 'val')) : 0;
+  const ilvlEl = xmlFirstChild(numPr, 'ilvl');
+  const parsedLevel = ilvlEl ? parseNumberValue(xmlAttr(ilvlEl, 'val')) : 0;
   const level = parsedLevel !== null && parsedLevel >= 0 ? Math.floor(parsedLevel) : 0;
   return { id, level };
 }
 
 function parseSectionLinePitchPt(sectPrElem: XmlElementLike | null): number | undefined {
   if (!sectPrElem) return undefined;
-  const docGrid = getXmlFirstChild(sectPrElem, 'docGrid');
+  const docGrid = xmlFirstChild(sectPrElem, 'docGrid');
   if (!docGrid) return undefined;
-  const linePitch = parseNumberValue(getXmlAttr(docGrid, 'linePitch'));
+  const linePitch = parseNumberValue(xmlAttr(docGrid, 'linePitch'));
   if (linePitch === null || linePitch <= 0) return undefined;
   return linePitch / 20;
 }
@@ -279,39 +236,33 @@ function parseSectionLinePitchPt(sectPrElem: XmlElementLike | null): number | un
 function parsePPrLayout(pPrElem: XmlElementLike | null): {
   layer: ParagraphLayoutLayer;
   numbering?: { id: string; level: number };
-  sectionLinePitchPt?: number;
-  hasSectionBreak: boolean;
 } {
   const layer: ParagraphLayoutLayer = {};
   if (!pPrElem) {
-    return { layer, hasSectionBreak: false };
+    return { layer };
   }
 
-  const indElem = getXmlFirstChild(pPrElem, 'ind');
+  const indElem = xmlFirstChild(pPrElem, 'ind');
   if (indElem) {
-    Object.assign(layer, parseIndAttributes((name) => getXmlAttr(indElem, name)));
+    Object.assign(layer, parseIndAttributes((name) => xmlAttr(indElem, name)));
   }
 
-  const spacingElem = getXmlFirstChild(pPrElem, 'spacing');
+  const spacingElem = xmlFirstChild(pPrElem, 'spacing');
   if (spacingElem) {
-    Object.assign(layer, parseSpacingAttributes((name) => getXmlAttr(spacingElem, name)));
+    Object.assign(layer, parseSpacingAttributes((name) => xmlAttr(spacingElem, name)));
   }
 
-  const rPrElem = getXmlFirstChild(pPrElem, 'rPr');
+  const rPrElem = xmlFirstChild(pPrElem, 'rPr');
   const fontSizePt = parseRunFontSizePt(rPrElem);
   if (fontSizePt !== undefined) {
     layer.fontSizePt = fontSizePt;
   }
 
   const numbering = parseNumberingRef(pPrElem);
-  const sectPrElem = getXmlFirstChild(pPrElem, 'sectPr');
-  const sectionLinePitchPt = parseSectionLinePitchPt(sectPrElem);
 
   return {
     layer,
     numbering,
-    sectionLinePitchPt,
-    hasSectionBreak: sectPrElem !== null,
   };
 }
 
@@ -407,15 +358,16 @@ export function parseStylesXmlRoot(stylesRoot: XmlElementLike | null): ParsedSty
   };
   if (!stylesRoot) return registry;
 
-  for (const child of getXmlChildElements(stylesRoot)) {
-    if (child.localName === 'docDefaults') {
-      const pPrDefault = getXmlFirstChild(child, 'pPrDefault');
-      const pPr = pPrDefault ? getXmlFirstChild(pPrDefault, 'pPr') : null;
+  for (const child of xmlChildElements(stylesRoot)) {
+    const childName = xmlLocalName(child);
+    if (childName === 'docDefaults') {
+      const pPrDefault = xmlFirstChild(child, 'pPrDefault');
+      const pPr = pPrDefault ? xmlFirstChild(pPrDefault, 'pPr') : null;
       if (pPr) {
         registry.docDefaultP = parsePPrLayout(pPr).layer;
       }
-      const rPrDefault = getXmlFirstChild(child, 'rPrDefault');
-      const rPr = rPrDefault ? getXmlFirstChild(rPrDefault, 'rPr') : null;
+      const rPrDefault = xmlFirstChild(child, 'rPrDefault');
+      const rPr = rPrDefault ? xmlFirstChild(rPrDefault, 'rPr') : null;
       const defSz = parseRunFontSizePt(rPr);
       if (defSz !== undefined) {
         registry.docDefaultFontSizePt = defSz;
@@ -423,18 +375,18 @@ export function parseStylesXmlRoot(stylesRoot: XmlElementLike | null): ParsedSty
       continue;
     }
 
-    if (child.localName !== 'style') continue;
-    if (getXmlAttr(child, 'type') !== 'paragraph') continue;
+    if (childName !== 'style') continue;
+    if (xmlAttr(child, 'type') !== 'paragraph') continue;
 
-    const id = getXmlAttr(child, 'styleId');
+    const id = xmlAttr(child, 'styleId');
     if (!id) continue;
 
-    const isDefault = parseBoolAttr(getXmlAttr(child, 'default'));
-    const basedOnEl = getXmlFirstChild(child, 'basedOn');
-    const basedOn = basedOnEl ? getXmlAttr(basedOnEl, 'val') ?? undefined : undefined;
-    const pPr = getXmlFirstChild(child, 'pPr');
+    const isDefault = parseBoolAttr(xmlAttr(child, 'default'));
+    const basedOnEl = xmlFirstChild(child, 'basedOn');
+    const basedOn = basedOnEl ? xmlAttr(basedOnEl, 'val') ?? undefined : undefined;
+    const pPr = xmlFirstChild(child, 'pPr');
     const parsedPPr = parsePPrLayout(pPr);
-    const rPr = getXmlFirstChild(child, 'rPr');
+    const rPr = xmlFirstChild(child, 'rPr');
     const runFontSizePt = parseRunFontSizePt(rPr) ?? parsedPPr.layer.fontSizePt;
 
     registry.stylesById.set(id, {
@@ -462,14 +414,14 @@ export function parseNumberingXmlRoot(
 
   const abstractLevels = new Map<string, Map<number, ParagraphLayoutLayer>>();
 
-  for (const child of getXmlChildElements(numberingRoot, 'abstractNum')) {
-    const absId = getXmlAttr(child, 'abstractNumId');
+  for (const child of xmlChildElements(numberingRoot, 'abstractNum')) {
+    const absId = xmlAttr(child, 'abstractNumId');
     if (!absId) continue;
     const lvlMap = new Map<number, ParagraphLayoutLayer>();
-    for (const lvl of getXmlChildElements(child, 'lvl')) {
-      const ilvl = parseNumberValue(getXmlAttr(lvl, 'ilvl'));
+    for (const lvl of xmlChildElements(child, 'lvl')) {
+      const ilvl = parseNumberValue(xmlAttr(lvl, 'ilvl'));
       if (ilvl === null) continue;
-      const pPr = getXmlFirstChild(lvl, 'pPr');
+      const pPr = xmlFirstChild(lvl, 'pPr');
       const { layer } = parsePPrLayout(pPr);
       if (hasAnyLayoutLayerData(layer)) {
         lvlMap.set(Math.floor(ilvl), layer);
@@ -478,11 +430,11 @@ export function parseNumberingXmlRoot(
     abstractLevels.set(absId, lvlMap);
   }
 
-  for (const child of getXmlChildElements(numberingRoot, 'num')) {
-    const numId = getXmlAttr(child, 'numId');
+  for (const child of xmlChildElements(numberingRoot, 'num')) {
+    const numId = xmlAttr(child, 'numId');
     if (!numId) continue;
-    const absRef = getXmlFirstChild(child, 'abstractNumId');
-    const absId = absRef ? getXmlAttr(absRef, 'val') : null;
+    const absRef = xmlFirstChild(child, 'abstractNumId');
+    const absId = absRef ? xmlAttr(absRef, 'val') : null;
     const baseLevels = absId ? abstractLevels.get(absId) : undefined;
     if (baseLevels) {
       for (const [ilvl, layer] of baseLevels) {
@@ -490,12 +442,12 @@ export function parseNumberingXmlRoot(
       }
     }
 
-    for (const ov of getXmlChildElements(child, 'lvlOverride')) {
-      const ilvl = parseNumberValue(getXmlAttr(ov, 'ilvl'));
+    for (const ov of xmlChildElements(child, 'lvlOverride')) {
+      const ilvl = parseNumberValue(xmlAttr(ov, 'ilvl'));
       if (ilvl === null) continue;
-      const lvl = getXmlFirstChild(ov, 'lvl');
+      const lvl = xmlFirstChild(ov, 'lvl');
       if (!lvl) continue;
-      const pPr = getXmlFirstChild(lvl, 'pPr');
+      const pPr = xmlFirstChild(lvl, 'pPr');
       const { layer } = parsePPrLayout(pPr);
       if (hasAnyLayoutLayerData(layer)) {
         result.set(`${numId}:${Math.floor(ilvl)}`, layer);
@@ -536,8 +488,8 @@ function collectStyleChain(
 
 function flattenBodyXmlBlocks(xmlContainer: XmlElementLike, allowSdt: boolean): XmlElementLike[] {
   const out: XmlElementLike[] = [];
-  for (const child of getXmlChildElements(xmlContainer)) {
-    switch (child.localName) {
+  for (const child of xmlChildElements(xmlContainer)) {
+    switch (xmlLocalName(child)) {
       case 'p':
       case 'tbl':
         out.push(child);
@@ -549,7 +501,7 @@ function flattenBodyXmlBlocks(xmlContainer: XmlElementLike, allowSdt: boolean): 
         break;
       case 'sdt':
         if (allowSdt) {
-          const sdtContent = getXmlFirstChild(child, 'sdtContent');
+          const sdtContent = xmlFirstChild(child, 'sdtContent');
           if (sdtContent) {
             out.push(...flattenBodyXmlBlocks(sdtContent, true));
           }
@@ -563,16 +515,17 @@ function flattenBodyXmlBlocks(xmlContainer: XmlElementLike, allowSdt: boolean): 
 }
 
 function collectXmlTxbxContents(node: XmlElementLike, out: XmlElementLike[]): void {
-  for (const child of getXmlChildElements(node)) {
-    if (child.localName === 'txbxContent') {
+  for (const child of xmlChildElements(node)) {
+    const childName = xmlLocalName(child);
+    if (childName === 'txbxContent') {
       out.push(child);
       continue;
     }
-    // 跳过 AlternateContent 中的 Fallback，避免与 docx-preview 只选 Choice 冲突
-    if (child.localName === 'AlternateContent') {
-      const choice = getXmlFirstChild(child, 'Choice');
-      const fallback = getXmlFirstChild(child, 'Fallback');
-      const branch = choice ?? fallback;
+    // 对齐 docx-preview：AlternateContent 优先走 Fallback 分支（无 Fallback 时回退 Choice）
+    if (childName === 'AlternateContent') {
+      const choice = xmlFirstChild(child, 'Choice');
+      const fallback = xmlFirstChild(child, 'Fallback');
+      const branch = fallback ?? choice;
       if (branch) {
         collectXmlTxbxContents(branch, out);
       }
@@ -612,9 +565,9 @@ function computeBodySectionLinePitches(
   const sectionEndIndices: Array<{ blockIdx: number; linePitchPt?: number }> = [];
   for (let i = 0; i < bodyBlocks.length; i += 1) {
     const blk = bodyBlocks[i];
-    if (blk.localName !== 'p') continue;
-    const pPr = getXmlFirstChild(blk, 'pPr');
-    const sectPr = pPr ? getXmlFirstChild(pPr, 'sectPr') : null;
+    if (xmlLocalName(blk) !== 'p') continue;
+    const pPr = xmlFirstChild(blk, 'pPr');
+    const sectPr = pPr ? xmlFirstChild(pPr, 'sectPr') : null;
     if (sectPr) {
       sectionEndIndices.push({
         blockIdx: i,
@@ -677,11 +630,12 @@ export function collectPatchesFromXmlContainer(
     allowSdt: boolean;
     defaultLinePitchPt?: number;
     sectionLinePitches?: Array<number | undefined>;
+    preFlattenedBlocks?: XmlElementLike[];
   },
 ): void {
   if (!Array.isArray(astChildren) || astChildren.length === 0) return;
 
-  const xmlBlocks = flattenBodyXmlBlocks(xmlContainer, options.allowSdt);
+  const xmlBlocks = options.preFlattenedBlocks ?? flattenBodyXmlBlocks(xmlContainer, options.allowSdt);
   if (xmlBlocks.length !== astChildren.length) return;
 
   for (let i = 0; i < xmlBlocks.length; i += 1) {
@@ -693,8 +647,9 @@ export function collectPatchesFromXmlContainer(
       ? options.sectionLinePitches[i]
       : options.defaultLinePitchPt;
 
-    if (xmlNode.localName === 'p' && astNode.type === 'paragraph') {
-      const pPr = getXmlFirstChild(xmlNode, 'pPr');
+    const xmlTag = xmlLocalName(xmlNode);
+    if (xmlTag === 'p' && astNode.type === 'paragraph') {
+      const pPr = xmlFirstChild(xmlNode, 'pPr');
       const parsedPPr = parsePPrLayout(pPr);
       const styleChain = collectStyleChain(astNode.styleName, registry);
 
@@ -773,15 +728,15 @@ export function collectPatchesFromXmlContainer(
       continue;
     }
 
-    if (xmlNode.localName === 'tbl' && astNode.type === 'table' && Array.isArray(astNode.children)) {
-      const xmlRows = getXmlChildElements(xmlNode, 'tr');
+    if (xmlTag === 'tbl' && astNode.type === 'table' && Array.isArray(astNode.children)) {
+      const xmlRows = xmlChildElements(xmlNode, 'tr');
       if (xmlRows.length !== astNode.children.length) continue;
 
       for (let r = 0; r < xmlRows.length; r += 1) {
         const astRow = astNode.children[r];
         if (!astRow || astRow.type !== 'row' || !Array.isArray(astRow.children)) continue;
 
-        const xmlCells = getXmlChildElements(xmlRows[r], 'tc');
+        const xmlCells = xmlChildElements(xmlRows[r], 'tc');
         if (xmlCells.length !== astRow.children.length) continue;
 
         for (let c = 0; c < xmlCells.length; c += 1) {
@@ -827,9 +782,9 @@ export async function collectDocxCjkLayout(doc: any): Promise<DocxCjkLayoutConte
 
     // 1. 正文 document.xml
     const docRoot = await loadPartXmlRoot(doc.documentPart);
-    const xmlBody = docRoot ? getXmlFirstChild(docRoot, 'body') : null;
+    const xmlBody = docRoot ? xmlFirstChild(docRoot, 'body') : null;
     if (xmlBody && Array.isArray(doc.documentPart?.body?.children)) {
-      const bodySectPr = getXmlFirstChild(xmlBody, 'sectPr');
+      const bodySectPr = xmlFirstChild(xmlBody, 'sectPr');
       defaultBodyLinePitchPt = parseSectionLinePitchPt(bodySectPr);
       const bodyBlocks = flattenBodyXmlBlocks(xmlBody, true);
       const sectionLinePitches = computeBodySectionLinePitches(bodyBlocks, defaultBodyLinePitchPt);
@@ -845,6 +800,7 @@ export async function collectDocxCjkLayout(doc: any): Promise<DocxCjkLayoutConte
           allowSdt: true,
           defaultLinePitchPt: defaultBodyLinePitchPt,
           sectionLinePitches,
+          preFlattenedBlocks: bodyBlocks,
         },
       );
     }
@@ -880,9 +836,10 @@ export async function collectDocxCjkLayout(doc: any): Promise<DocxCjkLayoutConte
           noteMap.set(String(n.id), n);
         }
       }
-      for (const noteEl of getXmlChildElements(notesRoot)) {
-        if (noteEl.localName !== 'footnote' && noteEl.localName !== 'endnote') continue;
-        const id = getXmlAttr(noteEl, 'id');
+      for (const noteEl of xmlChildElements(notesRoot)) {
+        const noteTag = xmlLocalName(noteEl);
+        if (noteTag !== 'footnote' && noteTag !== 'endnote') continue;
+        const id = xmlAttr(noteEl, 'id');
         if (!id) continue;
         const astNote = noteMap.get(id);
         if (!astNote || !Array.isArray(astNote.children)) continue;
@@ -909,18 +866,6 @@ export async function collectDocxCjkLayout(doc: any): Promise<DocxCjkLayoutConte
   }
 
   return { patches };
-}
-
-function measurePointToPixel(container: HTMLElement): number {
-  if (typeof document === 'undefined') return 96 / 72;
-  const probe = document.createElement('div');
-  probe.style.position = 'absolute';
-  probe.style.visibility = 'hidden';
-  probe.style.width = '100pt';
-  container.appendChild(probe);
-  const px = probe.offsetWidth;
-  probe.remove();
-  return px > 0 ? px / 100 : 96 / 72;
 }
 
 function hasVisibleParagraphContent(p: HTMLElement): boolean {
@@ -979,13 +924,21 @@ function measureParagraphCharSizePx(
   return fallbackPt * ptToPx;
 }
 
-function applyPatchToParagraphElement(
+interface PendingCjkWrite {
+  p: HTMLElement;
+  patch: DocxCjkParagraphPatch;
+  charSizePx: number;
+  lineHeightPx: number;
+  flags: { applyFirstLine: boolean; applyTop: boolean; applyBottom: boolean };
+}
+
+function prepareParagraphPatchWrite(
   p: HTMLElement,
   patch: DocxCjkParagraphPatch,
   ptToPx: number,
   flags: { applyFirstLine: boolean; applyTop: boolean; applyBottom: boolean },
   measureCharPx?: (p: HTMLElement, patch: DocxCjkParagraphPatch, ptToPx: number) => number,
-): void {
+): PendingCjkWrite {
   const needsCharSize =
     (flags.applyFirstLine && patch.textIndent?.kind === 'chars') ||
     patch.marginStart?.kind === 'chars' ||
@@ -999,6 +952,12 @@ function applyPatchToParagraphElement(
 
   const lineHeightPx =
     patch.linePitchPt !== undefined ? patch.linePitchPt * ptToPx : charSizePx * FALLBACK_LINE_HEIGHT_RATIO;
+
+  return { p, patch, charSizePx, lineHeightPx, flags };
+}
+
+function commitParagraphPatchWrite(item: PendingCjkWrite): void {
+  const { p, patch, charSizePx, lineHeightPx, flags } = item;
 
   if (flags.applyFirstLine && patch.textIndent) {
     p.style.textIndent =
@@ -1036,6 +995,41 @@ function applyPatchToParagraphElement(
   }
 }
 
+function collectParagraphBucketsByClass(
+  stageEl: HTMLElement,
+  patches: Map<string, DocxCjkParagraphPatch>,
+): Map<string, HTMLElement[]> {
+  const buckets = new Map<string, HTMLElement[]>();
+  const allParas = Array.from(stageEl.querySelectorAll<HTMLElement>('p'));
+
+  if (allParas.length > 0) {
+    for (const p of allParas) {
+      const classes = p.classList
+        ? Array.from(p.classList)
+        : (p.className ?? '').split(/\s+/);
+      for (const cls of classes) {
+        if (!cls.startsWith(DOCX_CJK_PARA_CLASS_PREFIX) || !patches.has(cls)) continue;
+        let list = buckets.get(cls);
+        if (!list) {
+          list = [];
+          buckets.set(cls, list);
+        }
+        list.push(p);
+      }
+    }
+    return buckets;
+  }
+
+  // 兼容极简测试 Mock（querySelectorAll 仅响应特定 `p.fp-cjk-p-*` 选择器）
+  for (const markerClass of patches.keys()) {
+    const matched = Array.from(stageEl.querySelectorAll<HTMLElement>(`p.${markerClass}`));
+    if (matched.length > 0) {
+      buckets.set(markerClass, matched);
+    }
+  }
+  return buckets;
+}
+
 /**
  * 在 DOM 挂载到 stageEl 之后，根据各段落实际渲染字号与分节行距应用字符单位缩进与行单位段距。
  */
@@ -1050,10 +1044,15 @@ export function applyDocxCjkLayout(
   if (!ctx || ctx.patches.size === 0) return;
 
   const ptToPx = options?.ptToPx ?? measurePointToPixel(stageEl);
+  const buckets = collectParagraphBucketsByClass(stageEl, ctx.patches);
+  if (buckets.size === 0) return;
+
+  // 阶段 1（批量读）：统一读取所有目标段落字号与可见性，避免读写交替触发强制回流
+  const pendingWrites: PendingCjkWrite[] = [];
 
   for (const [markerClass, patch] of ctx.patches) {
-    const matched = Array.from(stageEl.querySelectorAll<HTMLElement>(`p.${markerClass}`));
-    if (matched.length === 0) continue;
+    const matched = buckets.get(markerClass);
+    if (!matched || matched.length === 0) continue;
 
     const headerFooterParas: HTMLElement[] = [];
     const bodyParas: HTMLElement[] = [];
@@ -1068,12 +1067,14 @@ export function applyDocxCjkLayout(
 
     // 页眉/页脚在每一页都会独立克隆，每个实例均完整应用
     for (const p of headerFooterParas) {
-      applyPatchToParagraphElement(
-        p,
-        patch,
-        ptToPx,
-        { applyFirstLine: true, applyTop: true, applyBottom: true },
-        options?.measureCharPx,
+      pendingWrites.push(
+        prepareParagraphPatchWrite(
+          p,
+          patch,
+          ptToPx,
+          { applyFirstLine: true, applyTop: true, applyBottom: true },
+          options?.measureCharPx,
+        ),
       );
     }
 
@@ -1084,18 +1085,25 @@ export function applyDocxCjkLayout(
       const lastIdx = bodyParas.length - 1;
 
       for (let i = 0; i < bodyParas.length; i += 1) {
-        applyPatchToParagraphElement(
-          bodyParas[i],
-          patch,
-          ptToPx,
-          {
-            applyFirstLine: i === firstContentIdx,
-            applyTop: i === firstContentIdx,
-            applyBottom: i === lastIdx,
-          },
-          options?.measureCharPx,
+        pendingWrites.push(
+          prepareParagraphPatchWrite(
+            bodyParas[i],
+            patch,
+            ptToPx,
+            {
+              applyFirstLine: i === firstContentIdx,
+              applyTop: i === firstContentIdx,
+              applyBottom: i === lastIdx,
+            },
+            options?.measureCharPx,
+          ),
         );
       }
     }
+  }
+
+  // 阶段 2（批量写）：一次性提交所有样式写入
+  for (const item of pendingWrites) {
+    commitParagraphPatchWrite(item);
   }
 }

@@ -13,32 +13,22 @@ import {
   normalizeImageRotation,
   type NormalizedRotation,
 } from '../utils/imageLayout';
+import {
+  attachDragPannerEvents,
+  clamp,
+  formatFileSize,
+  isEditableTarget,
+  isRendererShortcutActive,
+} from '../utils/rendererCommon';
 
 const IMAGE_ZOOM_STEPS = [0.1, 0.25, 0.5, 0.67, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0];
+const DEFAULT_SVG_FALLBACK_WIDTH = 640;
+const DEFAULT_SVG_FALLBACK_HEIGHT = 480;
 
-function formatFileSize(bytes?: number): string {
-  if (!bytes || !Number.isFinite(bytes) || bytes <= 0) return '';
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!target || !(target instanceof HTMLElement)) {
-    return false;
-  }
-  const tag = target.tagName.toUpperCase();
-  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-    return true;
-  }
-  if (target.isContentEditable) {
-    return true;
-  }
-  return Boolean(target.closest('[contenteditable="true"], [role="textbox"]'));
+function isSvgFile(ext: string, filePath?: string | null): boolean {
+  const normalizedExt = ext.trim().toLowerCase();
+  if (normalizedExt === '.svg' || normalizedExt === 'svg') return true;
+  return Boolean(filePath && filePath.trim().toLowerCase().endsWith('.svg'));
 }
 
 function stepImageZoom(current: number, direction: -1 | 1): number {
@@ -52,7 +42,10 @@ function stepImageZoom(current: number, direction: -1 | 1): number {
   return prev ?? clamp(Math.round((normalized / 1.25) * 100) / 100, MIN_IMAGE_ZOOM, MAX_IMAGE_ZOOM);
 }
 
-function preloadImageElement(src: string): Promise<{ width: number; height: number }> {
+function preloadImageElement(
+  src: string,
+  isSvg: boolean,
+): Promise<{ width: number; height: number; intrinsicMissing: boolean }> {
   return new Promise((resolve, reject) => {
     const probe = new Image();
     probe.decoding = 'async';
@@ -63,19 +56,24 @@ function preloadImageElement(src: string): Promise<{ width: number; height: numb
     };
 
     probe.onload = () => {
-      const width = probe.naturalWidth || 300;
-      const height = probe.naturalHeight || 150;
+      const rawW = probe.naturalWidth || 0;
+      const rawH = probe.naturalHeight || 0;
+      const intrinsicMissing = rawW <= 0 || rawH <= 0;
+      const width =
+        rawW > 0 ? rawW : isSvg ? DEFAULT_SVG_FALLBACK_WIDTH : 300;
+      const height =
+        rawH > 0 ? rawH : isSvg ? DEFAULT_SVG_FALLBACK_HEIGHT : 150;
       if (typeof probe.decode === 'function') {
         void probe.decode().catch(() => {
           // 部分图片在已触发 onload 后 decode 仍可能因离线环境抛错，降级直接放行展示
         }).finally(() => {
           cleanup();
-          resolve({ width, height });
+          resolve({ width, height, intrinsicMissing });
         });
         return;
       }
       cleanup();
-      resolve({ width, height });
+      resolve({ width, height, intrinsicMissing });
     };
 
     probe.onerror = () => {
@@ -112,8 +110,9 @@ export function createImageRenderer(): PreviewRenderer {
   let frameEl: HTMLElement | null = null;
   let imgEl: HTMLImageElement | null = null;
 
-  let stateCb: ((info: PreviewStateInfo) => void) | null = null;
+  const stateListeners = new Set<(info: PreviewStateInfo) => void>();
   let dragPanner: DragPannerController | null = null;
+  let detachDragPannerEvents: (() => void) | null = null;
   let resizeObserver: ResizeObserver | null = null;
   let stopLocaleSync: (() => void) | null = null;
 
@@ -123,6 +122,8 @@ export function createImageRenderer(): PreviewRenderer {
   let currentPath: string | null = null;
   let currentExt = '';
   let currentSize: number | undefined;
+  let currentIsSvg = false;
+  let intrinsicSizeMissing = false;
 
   let naturalWidth = 0;
   let naturalHeight = 0;
@@ -146,23 +147,32 @@ export function createImageRenderer(): PreviewRenderer {
   };
 
   const emitState = () => {
-    stateCb?.({
+    const info: PreviewStateInfo = {
       kind: 'image',
       zoom: currentZoom,
       fitMode,
       rotation,
-      imageWidth: naturalWidth || undefined,
-      imageHeight: naturalHeight || undefined,
+      imageWidth: naturalWidth && !intrinsicSizeMissing ? naturalWidth : undefined,
+      imageHeight: naturalHeight && !intrinsicSizeMissing ? naturalHeight : undefined,
       imageBg: bgMode,
       fileSize: currentSize,
-    });
+    };
+    for (const cb of stateListeners) {
+      try {
+        cb(info);
+      } catch (err) {
+        console.error('[imageRenderer] state listener error:', err);
+      }
+    }
   };
 
   const updateInfoText = () => {
     if (!metaGroupEl) return;
     const parts: string[] = [];
-    if (naturalWidth > 0 && naturalHeight > 0) {
+    if (naturalWidth > 0 && naturalHeight > 0 && !intrinsicSizeMissing) {
       parts.push(`${naturalWidth} × ${naturalHeight}`);
+    } else if (currentIsSvg && naturalWidth > 0 && naturalHeight > 0) {
+      parts.push(tr('矢量图', 'Vector'));
     }
     const sizeText = formatFileSize(currentSize);
     if (sizeText) {
@@ -197,6 +207,7 @@ export function createImageRenderer(): PreviewRenderer {
       paddingY: 32,
       fitMode,
       zoom: currentZoom,
+      allowUpscale: currentIsSvg,
     });
 
     currentZoom = metrics.scale;
@@ -274,9 +285,7 @@ export function createImageRenderer(): PreviewRenderer {
   };
 
   const handleKeyDown = (e: KeyboardEvent) => {
-    if (destroyed || !rootEl || !rootEl.isConnected) return;
-    if (rootEl.closest('[hidden]')) return;
-    if (document.querySelector('dialog[open]')) return;
+    if (destroyed || !isRendererShortcutActive(rootEl)) return;
     if (e.defaultPrevented || e.ctrlKey || e.metaKey || e.altKey) return;
     if (isEditableTarget(e.target)) return;
     if (naturalWidth <= 0 || naturalHeight <= 0) return;
@@ -301,10 +310,59 @@ export function createImageRenderer(): PreviewRenderer {
     }
   };
 
+  const cleanupMounted = () => {
+    stopLocaleSync?.();
+    stopLocaleSync = null;
+    window.removeEventListener('keydown', handleKeyDown);
+    if (resizeObserver) {
+      resizeObserver.disconnect();
+      resizeObserver = null;
+    }
+    detachDragPannerEvents?.();
+    detachDragPannerEvents = null;
+    if (viewportEl) {
+      viewportEl.removeEventListener('wheel', handleWheel);
+    }
+    if (frameEl) {
+      frameEl.removeEventListener('dblclick', handleDblClick);
+    }
+    dragPanner?.destroy();
+    dragPanner = null;
+    if (imgEl) {
+      imgEl.removeAttribute('src');
+      imgEl = null;
+    }
+    if (rootEl) {
+      rootEl.remove();
+      rootEl = null;
+    }
+    infoBarEl = null;
+    metaGroupEl = null;
+    hintEl = null;
+    viewportEl = null;
+    stageEl = null;
+    frameEl = null;
+    lastViewportW = 0;
+    lastViewportH = 0;
+  };
+
   return {
     mount(target: HTMLElement) {
+      cleanupMounted();
+      revokeObjectUrl();
+      loadGeneration += 1;
+      currentPath = null;
+      currentExt = '';
+      currentSize = undefined;
+      currentIsSvg = false;
+      intrinsicSizeMissing = false;
+      naturalWidth = 0;
+      naturalHeight = 0;
+      lastBoxWidth = 0;
+      lastBoxHeight = 0;
       destroyed = false;
       container = target;
+      container.innerHTML = '';
       rootEl = document.createElement('div');
       rootEl.className = 'fp-image-root';
 
@@ -351,10 +409,9 @@ export function createImageRenderer(): PreviewRenderer {
           ),
       });
 
-      viewportEl.addEventListener('mousedown', dragPanner.handleMouseDown);
-      viewportEl.addEventListener('mousemove', dragPanner.handleHoverMove);
-      viewportEl.addEventListener('mouseleave', dragPanner.handleMouseLeave);
-      viewportEl.addEventListener('click', dragPanner.handleClickCapture, true);
+      detachDragPannerEvents = attachDragPannerEvents(viewportEl, dragPanner, {
+        detectTextHover: false,
+      });
       viewportEl.addEventListener('wheel', handleWheel, { passive: false });
       frameEl.addEventListener('dblclick', handleDblClick);
       window.addEventListener('keydown', handleKeyDown);
@@ -400,11 +457,19 @@ export function createImageRenderer(): PreviewRenderer {
       objectUrl: string | null,
       meta: { name: string; path: string; ext: string; size?: number },
     ) {
-      if (!imgEl || !rootEl || !viewportEl || destroyed) return;
+      if (!imgEl || !rootEl || !viewportEl || destroyed) {
+        if (objectUrl && objectUrl !== activeObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        return;
+      }
 
       const gen = ++loadGeneration;
       const src = mountInfo?.url ?? objectUrl;
       if (!src) {
+        if (objectUrl && objectUrl !== activeObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
         throw new Error(tr('缺少可用的图片预览地址', 'Missing available image preview URL.'));
       }
 
@@ -414,10 +479,20 @@ export function createImageRenderer(): PreviewRenderer {
       const prevNaturalH = naturalHeight;
       const prevScrollLeft = viewportEl.scrollLeft;
       const prevScrollTop = viewportEl.scrollTop;
+      const nextIsSvg = isSvgFile(meta.ext, meta.path || meta.name);
 
-      const dims = await preloadImageElement(src);
+      let dims: { width: number; height: number; intrinsicMissing: boolean };
+      try {
+        dims = await preloadImageElement(src, nextIsSvg);
+      } catch (err) {
+        if (objectUrl && objectUrl !== prevObjectUrl && objectUrl !== activeObjectUrl) {
+          URL.revokeObjectURL(objectUrl);
+        }
+        throw err;
+      }
+
       if (destroyed || gen !== loadGeneration || !imgEl || !viewportEl) {
-        if (objectUrl && objectUrl !== prevObjectUrl) {
+        if (objectUrl && objectUrl !== prevObjectUrl && objectUrl !== activeObjectUrl) {
           URL.revokeObjectURL(objectUrl);
         }
         return;
@@ -426,6 +501,8 @@ export function createImageRenderer(): PreviewRenderer {
       currentPath = meta.path;
       currentExt = meta.ext;
       currentSize = mountInfo?.size ?? meta.size;
+      currentIsSvg = nextIsSvg;
+      intrinsicSizeMissing = dims.intrinsicMissing;
       naturalWidth = dims.width;
       naturalHeight = dims.height;
 
@@ -474,52 +551,25 @@ export function createImageRenderer(): PreviewRenderer {
     },
 
     onStateChange(cb) {
-      stateCb = cb;
+      stateListeners.add(cb);
     },
 
     destroy() {
       destroyed = true;
       loadGeneration += 1;
-      stopLocaleSync?.();
-      stopLocaleSync = null;
-      window.removeEventListener('keydown', handleKeyDown);
-      if (resizeObserver) {
-        resizeObserver.disconnect();
-        resizeObserver = null;
-      }
-      if (viewportEl && dragPanner) {
-        viewportEl.removeEventListener('mousedown', dragPanner.handleMouseDown);
-        viewportEl.removeEventListener('mousemove', dragPanner.handleHoverMove);
-        viewportEl.removeEventListener('mouseleave', dragPanner.handleMouseLeave);
-        viewportEl.removeEventListener('click', dragPanner.handleClickCapture, true);
-      }
-      if (viewportEl) {
-        viewportEl.removeEventListener('wheel', handleWheel);
-      }
-      if (frameEl) {
-        frameEl.removeEventListener('dblclick', handleDblClick);
-      }
-      dragPanner?.destroy();
-      dragPanner = null;
-
-      if (imgEl) {
-        imgEl.removeAttribute('src');
-        imgEl = null;
-      }
+      cleanupMounted();
       revokeObjectUrl();
-
-      if (rootEl) {
-        rootEl.remove();
-        rootEl = null;
-      }
-      infoBarEl = null;
-      metaGroupEl = null;
-      hintEl = null;
-      viewportEl = null;
-      stageEl = null;
-      frameEl = null;
       container = null;
-      stateCb = null;
+      currentPath = null;
+      currentExt = '';
+      currentSize = undefined;
+      currentIsSvg = false;
+      intrinsicSizeMissing = false;
+      naturalWidth = 0;
+      naturalHeight = 0;
+      lastBoxWidth = 0;
+      lastBoxHeight = 0;
+      stateListeners.clear();
     },
   };
 }

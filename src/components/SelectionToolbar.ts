@@ -395,6 +395,14 @@ export function createSelectionToolbar(
     renderSentMark();
   };
 
+  const resetCopyLabel = (): void => {
+    if (copyResetTimer !== null) {
+      clearTimeout(copyResetTimer);
+      copyResetTimer = null;
+    }
+    setCopyVisualState(false);
+  };
+
   const refresh = (): void => {
     if (destroyed) {
       return;
@@ -432,6 +440,9 @@ export function createSelectionToolbar(
       hide();
       return;
     }
+
+    // 新选区展示前重置复制反馈按钮，避免 1.4s 内串台显示绿色“已复制”
+    resetCopyLabel();
 
     const charCount = countSelectionChars(valid.text);
     metaEl.textContent = tr(`已选 ${charCount} 字`, `${charCount} chars`);
@@ -477,14 +488,6 @@ export function createSelectionToolbar(
       }
       refresh();
     });
-  };
-
-  const resetCopyLabel = (): void => {
-    if (copyResetTimer !== null) {
-      clearTimeout(copyResetTimer);
-      copyResetTimer = null;
-    }
-    setCopyVisualState(false);
   };
 
   // 阻止鼠标按下工具条时清除文档选区或触发宿主 mousedown 隐藏逻辑

@@ -1,9 +1,11 @@
-import type { PreviewKind, WorkspaceFileItem } from '../types/preview';
-import { onLocaleChange, tr } from '../utils/i18n';
+import {
+  LARGE_PDF_THRESHOLD_BYTES,
+  type PreviewKind,
+  type WorkspaceFileItem,
+} from '../types/preview';
+import { getCurrentLocale, onLocaleChange, tr } from '../utils/i18n';
 import { createIcon } from '../utils/icons';
 import { attachTablistKeyboard, renderTruncatableFileName } from '../utils/uiHelpers';
-
-const LARGE_PDF_THRESHOLD_BYTES = 20 * 1024 * 1024;
 
 export type BrowserKindFilter = 'all' | PreviewKind;
 
@@ -233,12 +235,24 @@ export function createWorkspaceBrowser(
   drawerCountBadge.className = 'fc-chip fc-tabular';
   drawerTitleWrap.append(drawerTitle, drawerCountBadge);
 
+  const drawerActions = document.createElement('div');
+  drawerActions.className = 'fp-drawer-actions';
+
+  const drawerRefreshBtn = document.createElement('button');
+  drawerRefreshBtn.type = 'button';
+  drawerRefreshBtn.className = 'fc-icon-btn fc-icon-btn--tonal';
+  const drawerRefreshIcon = createIcon('refresh', 15);
+  drawerRefreshBtn.appendChild(drawerRefreshIcon);
+  drawerRefreshBtn.addEventListener('click', () => callbacks.onRefreshList());
+
   const drawerCloseBtn = document.createElement('button');
   drawerCloseBtn.type = 'button';
   drawerCloseBtn.className = 'fc-icon-btn fc-icon-btn--tonal';
   drawerCloseBtn.appendChild(createIcon('close', 16));
   drawerCloseBtn.addEventListener('click', () => callbacks.onCloseDrawer?.());
-  drawerHeader.append(drawerTitleWrap, drawerCloseBtn);
+
+  drawerActions.append(drawerRefreshBtn, drawerCloseBtn);
+  drawerHeader.append(drawerTitleWrap, drawerActions);
 
   // =========================================================================
   // 3. 快捷打开卡片（路径直达 + 本地选择与拖拽）
@@ -412,13 +426,20 @@ export function createWorkspaceBrowser(
   const searchIcon = createIcon('search', 15);
   searchIcon.classList.add('fp-list-search-icon');
 
+  let searchDebounceTimer: number | null = null;
   const filterSearchInput = document.createElement('input');
   filterSearchInput.id = `${uidPrefix}-filter-search`;
   filterSearchInput.type = 'search';
   filterSearchInput.className = 'fp-input fp-list-search';
   filterSearchInput.addEventListener('input', () => {
-    currentKeyword = filterSearchInput.value.trim().toLowerCase();
-    renderFileList();
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+    }
+    searchDebounceTimer = window.setTimeout(() => {
+      searchDebounceTimer = null;
+      currentKeyword = filterSearchInput.value.trim().toLowerCase();
+      renderFileList();
+    }, 100);
   });
 
   searchWrap.append(searchLabel, searchIcon, filterSearchInput);
@@ -427,9 +448,32 @@ export function createWorkspaceBrowser(
   const listBody = document.createElement('div');
   listBody.className = 'fp-file-list';
 
+  const handleListBodyClick = (event: MouseEvent): void => {
+    const target = event.target as Element | null;
+    const itemBtn = target?.closest<HTMLButtonElement>('.fp-file-item');
+    const filePath = itemBtn?.dataset.filePath;
+    if (filePath) {
+      callbacks.onOpenDiskFile(filePath);
+    }
+  };
+  listBody.addEventListener('click', handleListBodyClick);
+
   listSection.append(listHeader, listBody);
   root.append(hero, drawerHeader, quickOpenCard, listSection);
   container.appendChild(root);
+
+  interface RenderSnapshot {
+    files: WorkspaceFileItem[];
+    activePath: string | null;
+    loading: boolean;
+    error: string | null;
+    filter: BrowserKindFilter;
+    keyword: string;
+    locale: string;
+    mode: 'welcome' | 'drawer';
+  }
+  let lastListSnapshot: RenderSnapshot | null = null;
+  let lastLocaleKey = '';
 
   function renderFilterCounts(): void {
     const counts: Record<BrowserKindFilter, number> = {
@@ -464,7 +508,33 @@ export function createWorkspaceBrowser(
     }
   }
 
-  function renderFileList(): void {
+  function renderFileList(force = false): void {
+    const locale = getCurrentLocale();
+    if (
+      !force &&
+      lastListSnapshot &&
+      lastListSnapshot.files === latestState.files &&
+      lastListSnapshot.activePath === latestState.activePath &&
+      lastListSnapshot.loading === latestState.loading &&
+      lastListSnapshot.error === latestState.error &&
+      lastListSnapshot.filter === currentFilter &&
+      lastListSnapshot.keyword === currentKeyword &&
+      lastListSnapshot.locale === locale &&
+      lastListSnapshot.mode === latestState.mode
+    ) {
+      return;
+    }
+    lastListSnapshot = {
+      files: latestState.files,
+      activePath: latestState.activePath,
+      loading: latestState.loading,
+      error: latestState.error,
+      filter: currentFilter,
+      keyword: currentKeyword,
+      locale,
+      mode: latestState.mode,
+    };
+
     renderFilterCounts();
     listBody.innerHTML = '';
 
@@ -530,7 +600,7 @@ export function createWorkspaceBrowser(
         itemBtn.setAttribute('aria-current', 'true');
       }
       itemBtn.title = file.path;
-      itemBtn.addEventListener('click', () => callbacks.onOpenDiskFile(file.path));
+      itemBtn.dataset.filePath = file.path;
 
       const glyphWell = document.createElement('span');
       glyphWell.className = 'fc-glyph-well fc-glyph-well--lg fp-file-glyph';
@@ -602,6 +672,11 @@ export function createWorkspaceBrowser(
     heroFormatsText.textContent = 'PPTX · DOCX · XLSX · PDF · IMG · AUDIO · VIDEO · HTML';
 
     drawerTitle.textContent = tr('工作区文档', 'Workspace Files');
+    const drawerRefreshTitle = tr('重新扫描工作区文件', 'Rescan workspace files');
+    drawerRefreshBtn.title = drawerRefreshTitle;
+    drawerRefreshBtn.setAttribute('aria-label', drawerRefreshTitle);
+    drawerRefreshIcon.classList.toggle('is-spinning', latestState.loading);
+
     const closeTitle = tr('关闭文件列表', 'Close file list');
     drawerCloseBtn.title = closeTitle;
     drawerCloseBtn.setAttribute('aria-label', closeTitle);
@@ -635,9 +710,11 @@ export function createWorkspaceBrowser(
   }
 
   applyLocaleText();
+  lastLocaleKey = `${getCurrentLocale()}:${latestState.loading}:${latestState.files.length}`;
   const stopLocaleSync = onLocaleChange(() => {
     applyLocaleText();
-    renderFileList();
+    lastLocaleKey = `${getCurrentLocale()}:${latestState.loading}:${latestState.files.length}`;
+    renderFileList(true);
   });
 
   function update(state: WorkspaceBrowserState): void {
@@ -648,7 +725,13 @@ export function createWorkspaceBrowser(
     drawerHeader.hidden = state.mode !== 'drawer';
     listTopBar.hidden = state.mode === 'drawer';
     refreshListBtn.disabled = state.loading;
-    applyLocaleText();
+    drawerRefreshBtn.disabled = state.loading;
+
+    const nextLocaleKey = `${getCurrentLocale()}:${state.loading}:${state.files.length}`;
+    if (lastLocaleKey !== nextLocaleKey) {
+      lastLocaleKey = nextLocaleKey;
+      applyLocaleText();
+    }
     renderFileList();
   }
 
@@ -657,6 +740,11 @@ export function createWorkspaceBrowser(
   }
 
   function destroy(): void {
+    if (searchDebounceTimer !== null) {
+      window.clearTimeout(searchDebounceTimer);
+      searchDebounceTimer = null;
+    }
+    listBody.removeEventListener('click', handleListBodyClick);
     stopLocaleSync();
     stopTablistKeyboard();
     root.remove();

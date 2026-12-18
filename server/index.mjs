@@ -5,6 +5,11 @@ import { basename, dirname, join, resolve, win32 } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { SidecarApp, Response } from 'sidecar_sdk';
 import {
+  PARSE_MAX_FILE_SIZE_BYTES,
+  RANGE_MOUNT_CONFIGS,
+  RAW_MAX_FILE_SIZE_BYTES,
+} from './formats.mjs';
+import {
   closeHtmlServer,
   mountAudioTarget,
   mountHtmlTarget,
@@ -40,21 +45,18 @@ function resolvePluginVersion() {
 }
 
 const PLUGIN_VERSION = resolvePluginVersion();
-const MAX_PARSED_READ_BYTES = 60 * 1024 * 1024; // 60 MB：Excel/PPT/Word 等需一次性载入渲染进程内存解析的格式上限
-const MAX_TEXT_READ_BYTES = 80 * 1024 * 1024; // 80 MB：其余由 /api/fs/read 直接读取的文件上限
-const MAX_PDF_BYTES = 1024 * 1024 * 1024; // 1 GB PDF 流式预览安全上限
-const MAX_VIDEO_BYTES = 4 * 1024 * 1024 * 1024; // 4 GB MP4/WebM 流式播放安全上限
-const MAX_AUDIO_BYTES = 1024 * 1024 * 1024; // 1 GB 音频流式播放安全上限
-const MAX_IMAGE_BYTES = 256 * 1024 * 1024; // 256 MB 图片预览安全上限
-
-// 按文件路径缓存静态资源内容，并以 stat.mtimeMs + size 判定失效，兼顾高并发读取性能与开发热构建刷新
-const staticFileCache = new Map();
 
 function getReadLimitBytes(kind) {
   if (kind === 'excel' || kind === 'ppt' || kind === 'word') {
-    return MAX_PARSED_READ_BYTES;
+    return PARSE_MAX_FILE_SIZE_BYTES;
   }
-  return MAX_TEXT_READ_BYTES;
+  return RAW_MAX_FILE_SIZE_BYTES;
+}
+
+function attachSpawnErrorGuard(child) {
+  child.on('error', (err) => {
+    console.error('[file-preview] 打开系统文件管理器失败:', err);
+  });
 }
 
 function revealFileInExplorer(targetPath) {
@@ -66,6 +68,7 @@ function revealFileInExplorer(targetPath) {
       windowsHide: false,
       windowsVerbatimArguments: true,
     });
+    attachSpawnErrorGuard(child);
     child.unref();
     return;
   }
@@ -74,6 +77,7 @@ function revealFileInExplorer(targetPath) {
       detached: true,
       stdio: 'ignore',
     });
+    attachSpawnErrorGuard(child);
     child.unref();
     return;
   }
@@ -81,6 +85,7 @@ function revealFileInExplorer(targetPath) {
     detached: true,
     stdio: 'ignore',
   });
+  attachSpawnErrorGuard(child);
   child.unref();
 }
 
@@ -120,6 +125,7 @@ function jsonResponse(payload, status = 200, ResponseClass = Response) {
 
 /**
  * 包装 API 处理器，统一捕获 HttpError 与未知异常并转换为规范 HTTP 状态码。
+ * 未知内部错误仅在服务端日志记录详情，向客户端返回通用中文提示。
  * @template T
  * @param {(data: Record<string, any>) => Promise<T> | T} handler
  * @param {typeof Response} [ResponseClass]
@@ -133,63 +139,10 @@ export function withErrorHandling(handler, ResponseClass = Response) {
       if (err instanceof HttpError) {
         return jsonResponse({ error: err.message, code: err.code }, err.status, ResponseClass);
       }
-      const message = err instanceof Error ? err.message : '服务器内部错误';
-      return jsonResponse({ error: message, code: 'INTERNAL_ERROR' }, 500, ResponseClass);
+      console.error('[file-preview] 未处理接口异常:', err);
+      return jsonResponse({ error: '服务器内部错误', code: 'INTERNAL_ERROR' }, 500, ResponseClass);
     }
   };
-}
-
-/**
- * 读取静态文件内容并构造 Response（带 mtimeMs/size 校验的内存缓存）；若缺失则返回 404。
- * @param {string} filePath
- * @param {string} contentType
- * @param {typeof Response} [ResponseClass]
- * @returns {Response}
- */
-function serveStaticFile(filePath, contentType, ResponseClass = Response) {
-  let stat;
-  try {
-    stat = statSync(filePath);
-    if (!stat.isFile()) {
-      stat = null;
-    }
-  } catch {
-    stat = null;
-  }
-
-  if (!stat) {
-    staticFileCache.delete(filePath);
-    return new ResponseClass('Not Found', {
-      contentType: 'text/plain; charset=utf-8',
-      status: 404,
-      headers: {
-        'X-Content-Type-Options': 'nosniff',
-        'Cache-Control': 'no-store',
-      },
-    });
-  }
-
-  const cached = staticFileCache.get(filePath);
-  let content;
-  if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-    content = cached.content;
-  } else {
-    content = readFileSync(filePath);
-    staticFileCache.set(filePath, {
-      mtimeMs: stat.mtimeMs,
-      size: stat.size,
-      content,
-    });
-  }
-
-  return new ResponseClass(content, {
-    contentType,
-    status: 200,
-    headers: {
-      'X-Content-Type-Options': 'nosniff',
-      'Cache-Control': 'no-store',
-    },
-  });
 }
 
 /**
@@ -200,6 +153,11 @@ function serveStaticFile(filePath, contentType, ResponseClass = Response) {
  * @param {string} [options.distDir]
  * @param {string} [options.assetsDir]
  * @param {typeof mountHtmlTarget} [options.mountHtml]
+ * @param {typeof mountPdfTarget} [options.mountPdf]
+ * @param {typeof mountVideoTarget} [options.mountVideo]
+ * @param {typeof mountAudioTarget} [options.mountAudio]
+ * @param {typeof mountImageTarget} [options.mountImage]
+ * @param {(targetPath: string) => void} [options.revealFile]
  * @param {string[] | null} [options.allowedRootsOverride] 仅用于测试覆盖
  */
 export function registerRoutes(app, options = {}) {
@@ -215,22 +173,125 @@ export function registerRoutes(app, options = {}) {
   const revealFile = options.revealFile || revealFileInExplorer;
   const allowedRootsOverride = options.allowedRootsOverride || null;
 
+  // 实例级静态资源内存缓存，以 stat.mtimeMs + size 判定失效，避免跨测试或多实例泄漏
+  const staticFileCache = new Map();
+
+  /**
+   * 读取静态文件内容并构造 Response；若缺失返回 404，读取异常清理缓存并返回 404/503。
+   * @param {string} filePath
+   * @param {string} contentType
+   * @returns {Response}
+   */
+  function serveStaticFile(filePath, contentType) {
+    let stat;
+    try {
+      stat = statSync(filePath);
+      if (!stat.isFile()) {
+        stat = null;
+      }
+    } catch {
+      stat = null;
+    }
+
+    if (!stat) {
+      staticFileCache.delete(filePath);
+      return new ResponseClass('Not Found', {
+        contentType: 'text/plain; charset=utf-8',
+        status: 404,
+        headers: {
+          'X-Content-Type-Options': 'nosniff',
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    const cached = staticFileCache.get(filePath);
+    let content;
+    if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+      content = cached.content;
+    } else {
+      try {
+        content = readFileSync(filePath);
+      } catch (err) {
+        staticFileCache.delete(filePath);
+        const isNotFound = err && (err.code === 'ENOENT' || err.code === 'ENOTDIR');
+        return new ResponseClass(isNotFound ? 'Not Found' : 'Service Unavailable', {
+          contentType: 'text/plain; charset=utf-8',
+          status: isNotFound ? 404 : 503,
+          headers: {
+            'X-Content-Type-Options': 'nosniff',
+            'Cache-Control': 'no-store',
+          },
+        });
+      }
+      staticFileCache.set(filePath, {
+        mtimeMs: stat.mtimeMs,
+        size: stat.size,
+        content,
+      });
+    }
+
+    return new ResponseClass(content, {
+      contentType,
+      status: 200,
+      headers: {
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store',
+      },
+    });
+  }
+
+  /**
+   * 按 RANGE_MOUNT_CONFIGS 统一注册独立端口流式/媒体挂载路由。
+   * @param {'p' | 'v' | 'a' | 'i'} prefix
+   * @param {(filePath: string) => Promise<{ url: string, mountId: string, fileName: string, size: number }>} mountFn
+   */
+  function registerRangeMountRoute(prefix, mountFn) {
+    const config = RANGE_MOUNT_CONFIGS[prefix];
+    app.api(
+      config.apiPath,
+      withErrorHandling(async (data) => {
+        const info = validateFilePath(data.file, {
+          workspaceUris: data.workspaceUris,
+          allowedRootsOverride,
+        });
+
+        if (info.kind !== config.kind) {
+          throw new HttpError(415, config.apiInvalidMessage, config.apiInvalidCode);
+        }
+
+        if (info.size > config.maxBytes) {
+          throw new HttpError(413, config.tooLargeMessage, 'FILE_TOO_LARGE');
+        }
+
+        const mounted = await mountFn(info.path);
+        return {
+          url: mounted.url,
+          mountId: mounted.mountId,
+          fileName: info.name,
+          size: info.size,
+        };
+      }, ResponseClass),
+      'POST',
+    );
+  }
+
   // 静态页面与脚本资源路由（SidecarApp 为精确匹配）
-  app.page('/', () => serveStaticFile(join(distDir, 'index.html'), 'text/html; charset=utf-8', ResponseClass));
+  app.page('/', () => serveStaticFile(join(distDir, 'index.html'), 'text/html; charset=utf-8'));
   app.page('/index.html', () =>
-    serveStaticFile(join(distDir, 'index.html'), 'text/html; charset=utf-8', ResponseClass),
+    serveStaticFile(join(distDir, 'index.html'), 'text/html; charset=utf-8'),
   );
   app.page('/app.js', () =>
-    serveStaticFile(join(distDir, 'app.js'), 'application/javascript; charset=utf-8', ResponseClass),
+    serveStaticFile(join(distDir, 'app.js'), 'application/javascript; charset=utf-8'),
   );
   app.page('/pdf.worker.js', () =>
-    serveStaticFile(join(distDir, 'pdf.worker.js'), 'application/javascript; charset=utf-8', ResponseClass),
+    serveStaticFile(join(distDir, 'pdf.worker.js'), 'application/javascript; charset=utf-8'),
   );
   app.page('/styles.css', () =>
-    serveStaticFile(join(distDir, 'styles.css'), 'text/css; charset=utf-8', ResponseClass),
+    serveStaticFile(join(distDir, 'styles.css'), 'text/css; charset=utf-8'),
   );
   app.page('/assets/logo.svg', () =>
-    serveStaticFile(join(assetsDir, 'logo.svg'), 'image/svg+xml', ResponseClass),
+    serveStaticFile(join(assetsDir, 'logo.svg'), 'image/svg+xml'),
   );
 
   // 健康检查
@@ -270,12 +331,16 @@ export function registerRoutes(app, options = {}) {
       });
 
       const limitBytes = getReadLimitBytes(info.kind);
+      const limitMb = Math.round(limitBytes / (1024 * 1024));
       if (info.size > limitBytes) {
-        const limitMb = Math.round(limitBytes / (1024 * 1024));
         throw new HttpError(413, `文件体积超过 ${limitMb}MB 内存解析预览上限`, 'FILE_TOO_LARGE');
       }
 
       const buffer = await readFile(info.path);
+      if (buffer.length > limitBytes) {
+        throw new HttpError(413, `文件体积超过 ${limitMb}MB 内存解析预览上限`, 'FILE_TOO_LARGE');
+      }
+
       return new ResponseClass(buffer, {
         contentType: 'application/octet-stream',
         status: 200,
@@ -340,121 +405,11 @@ export function registerRoutes(app, options = {}) {
     'POST',
   );
 
-  // 挂载 PDF 文件到独立端口 HTTP Range 流式预览服务
-  app.api(
-    '/api/pdf/mount',
-    withErrorHandling(async (data) => {
-      const info = validateFilePath(data.file, {
-        workspaceUris: data.workspaceUris,
-        allowedRootsOverride,
-      });
-
-      if (info.kind !== 'pdf') {
-        throw new HttpError(415, '仅支持将 .pdf 文件挂载到流式预览服务', 'NOT_PDF_FILE');
-      }
-
-      if (info.size > MAX_PDF_BYTES) {
-        throw new HttpError(413, 'PDF 文件体积超过 1GB 预览上限', 'FILE_TOO_LARGE');
-      }
-
-      const mounted = await mountPdf(info.path);
-      return {
-        url: mounted.url,
-        mountId: mounted.mountId,
-        fileName: info.name,
-        size: info.size,
-      };
-    }, ResponseClass),
-    'POST',
-  );
-
-  // 挂载视频文件（.mp4 / .webm）到独立端口 HTTP Range 流式播放服务
-  app.api(
-    '/api/video/mount',
-    withErrorHandling(async (data) => {
-      const info = validateFilePath(data.file, {
-        workspaceUris: data.workspaceUris,
-        allowedRootsOverride,
-      });
-
-      if (info.kind !== 'mp4') {
-        throw new HttpError(415, '仅支持将 .mp4 或 .webm 视频挂载到流式播放服务', 'NOT_VIDEO_FILE');
-      }
-
-      if (info.size > MAX_VIDEO_BYTES) {
-        throw new HttpError(413, '视频文件体积超过 4GB 预览上限', 'FILE_TOO_LARGE');
-      }
-
-      const mounted = await mountVideo(info.path);
-      return {
-        url: mounted.url,
-        mountId: mounted.mountId,
-        fileName: info.name,
-        size: info.size,
-      };
-    }, ResponseClass),
-    'POST',
-  );
-
-  // 挂载音频文件（.mp3 / .wav / .m4a / .ogg / .flac）到独立端口 HTTP Range 流式播放服务
-  app.api(
-    '/api/audio/mount',
-    withErrorHandling(async (data) => {
-      const info = validateFilePath(data.file, {
-        workspaceUris: data.workspaceUris,
-        allowedRootsOverride,
-      });
-
-      if (info.kind !== 'audio') {
-        throw new HttpError(415, '仅支持将 .mp3、.wav、.m4a、.ogg 或 .flac 音频挂载到流式播放服务', 'NOT_AUDIO_FILE');
-      }
-
-      if (info.size > MAX_AUDIO_BYTES) {
-        throw new HttpError(413, '音频文件体积超过 1GB 预览上限', 'FILE_TOO_LARGE');
-      }
-
-      const mounted = await mountAudio(info.path);
-      return {
-        url: mounted.url,
-        mountId: mounted.mountId,
-        fileName: info.name,
-        size: info.size,
-      };
-    }, ResponseClass),
-    'POST',
-  );
-
-  // 挂载图片文件（.jpg / .jpeg / .png / .webp / .gif / .svg / .bmp / .ico / .avif）到独立端口静态预览服务
-  app.api(
-    '/api/image/mount',
-    withErrorHandling(async (data) => {
-      const info = validateFilePath(data.file, {
-        workspaceUris: data.workspaceUris,
-        allowedRootsOverride,
-      });
-
-      if (info.kind !== 'image') {
-        throw new HttpError(
-          415,
-          '仅支持将 .jpg、.jpeg、.png、.webp、.gif、.svg、.bmp、.ico 或 .avif 图片挂载到预览服务',
-          'NOT_IMAGE_FILE',
-        );
-      }
-
-      if (info.size > MAX_IMAGE_BYTES) {
-        throw new HttpError(413, '图片文件体积超过 256MB 预览上限', 'FILE_TOO_LARGE');
-      }
-
-      const mounted = await mountImage(info.path);
-      return {
-        url: mounted.url,
-        mountId: mounted.mountId,
-        fileName: info.name,
-        size: info.size,
-      };
-    }, ResponseClass),
-    'POST',
-  );
+  // 统一注册 PDF / 视频 / 音频 / 图片四类独立端口流式挂载路由
+  registerRangeMountRoute('p', mountPdf);
+  registerRangeMountRoute('v', mountVideo);
+  registerRangeMountRoute('a', mountAudio);
+  registerRangeMountRoute('i', mountImage);
 
   return app;
 }

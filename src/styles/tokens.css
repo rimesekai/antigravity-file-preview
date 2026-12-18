@@ -40,7 +40,6 @@
   /* 主色柔和容器（仅用于焦点装饰或状态角标，绝不铺满普通大卡片） */
   --fc-primary-tint: color-mix(in oklab, var(--fc-primary) 12%, var(--fc-surface-card));
   --fc-primary-tint-strong: color-mix(in oklab, var(--fc-primary) 18%, var(--fc-surface-card));
-  --fc-series-2: color-mix(in oklab, var(--fc-primary) 45%, var(--fc-surface-card));
 
   /* ------------------------------------------------------------------
    * 3. 四层无边框表面层级 (page -> card -> block -> inset) + chrome
@@ -101,7 +100,6 @@
   --fc-error: light-dark(#dc2626, #f87171);
   --fc-error-container: light-dark(#fee2e2, #521818);
   --fc-on-error-container: light-dark(#7f1d1d, #fee2e2);
-  --fc-destructive: light-dark(#ff3b30, #ff453a);
 
   /* ------------------------------------------------------------------
    * 6. 字体栈与排版
@@ -116,8 +114,6 @@
   --fc-radius-card: 24px;
   --fc-radius-block: 16px;
   --fc-radius-tab: 14px;
-  --fc-radius-badge: 10px;
-  --fc-radius-table-header: 10px;
   --fc-radius-pill: 9999px;
 
   /* ------------------------------------------------------------------
@@ -154,36 +150,12 @@
   --fc-duration-tab: 220ms;
   --fc-duration-normal: 300ms;
   --fc-duration-droplet: 420ms;
-  --fc-duration-slow: 460ms;
-
-  /* Liquid Glass 液态毛玻璃浮层变量 */
-  --fc-glass-bg: color-mix(in srgb, var(--fc-surface-floating) 76%, transparent);
-  --fc-glass-blur: blur(22px) saturate(175%);
-  --fc-glass-edge: color-mix(in srgb, #ffffff 34%, transparent);
 
   /* 原生控件与滚动条适配 */
   accent-color: var(--fc-primary);
   --fc-scrollbar-thumb: color-mix(in srgb, var(--fc-on-surface) 24%, transparent);
   --fc-scrollbar-track: transparent;
   scrollbar-color: var(--fc-scrollbar-thumb) var(--fc-scrollbar-track);
-
-  /* ------------------------------------------------------------------
-   * 10. 旧版 --fp-* 变量语义映射（保障渲染器与扩展兼容性）
-   * ------------------------------------------------------------------ */
-  --fp-bg: var(--fc-surface-page);
-  --fp-fg: var(--fc-on-surface);
-  --fp-card: var(--fc-surface-card);
-  --fp-secondary: var(--fc-surface-block);
-  --fp-muted: var(--fc-surface-block);
-  --fp-muted-fg: var(--fc-on-surface-variant);
-  --fp-primary: var(--fc-primary);
-  --fp-border: var(--fc-divider-subtle);
-  --fp-error: var(--fc-error);
-  --fp-font: var(--fc-font-sans);
-  --fp-mono: var(--fc-font-mono);
-  --fp-hover: var(--fc-hover-overlay);
-  --fp-active-soft: var(--fc-primary-tint);
-  --fp-shadow: var(--fc-shadow-e2);
 }
 
 /* 遵循 modern-web-guidance `dark-mode-toggle`：将 <meta name="color-scheme"> 与宿主解析结果同步映射到 :root */
@@ -192,8 +164,6 @@
   color-scheme: dark;
   --fc-shadow-e1: var(--fc-shadow-e1-dark);
   --fc-shadow-e2: var(--fc-shadow-e2-dark);
-  --fc-glass-bg: color-mix(in srgb, var(--fc-surface-inset) 68%, transparent);
-  --fc-glass-edge: color-mix(in srgb, #ffffff 12%, transparent);
 }
 
 :root:has(> head > meta[name="color-scheme"][content="light"]),
@@ -201,16 +171,12 @@
   color-scheme: light;
   --fc-shadow-e1: var(--fc-shadow-e1-light);
   --fc-shadow-e2: var(--fc-shadow-e2-light);
-  --fc-glass-bg: color-mix(in srgb, var(--fc-surface-floating) 76%, transparent);
-  --fc-glass-edge: color-mix(in srgb, #ffffff 34%, transparent);
 }
 
 @media (prefers-color-scheme: dark) {
   :root:has(> head > meta[name="color-scheme"][content="light dark"]):not([data-resolved-theme="light"]) {
     --fc-shadow-e1: var(--fc-shadow-e1-dark);
     --fc-shadow-e2: var(--fc-shadow-e2-dark);
-    --fc-glass-bg: color-mix(in srgb, var(--fc-surface-inset) 68%, transparent);
-    --fc-glass-edge: color-mix(in srgb, #ffffff 12%, transparent);
   }
 
   :root:has(> head > meta[name="color-scheme"][content="light dark"]):not([data-resolved-theme="light"]):is([data-seed-id="auto-pair"], :not([data-seed-id])) {
@@ -218,6 +184,14 @@
     --fc-seed-s: 90%;
     --fc-seed-l-light: 48%;
     --fc-seed-l-dark: 62%;
+  }
+
+  :root[data-pure-black="true"]:has(> head > meta[name="color-scheme"][content="light dark"]):not([data-resolved-theme="light"]) {
+    --fc-surface-page-dark: #000000;
+    --fc-surface-chrome-dark: #09090b;
+    --fc-surface-card-dark: color-mix(in oklab, #141416 calc(100% - var(--fc-tint-strength) * 0.7), var(--fc-primary));
+    --fc-surface-block-dark: color-mix(in oklab, #202024 calc(100% - var(--fc-tint-strength) * 0.8), var(--fc-primary));
+    --fc-surface-inset-dark: color-mix(in oklab, #2b2b30 calc(100% - var(--fc-tint-strength) * 0.8), var(--fc-primary));
   }
 }
 
@@ -341,7 +315,6 @@
     --fc-error: #dc2626;
     --fc-error-container: #fee2e2;
     --fc-on-error-container: #7f1d1d;
-    --fc-destructive: #ff3b30;
   }
 
   :root[data-resolved-theme="dark"] {
@@ -365,6 +338,5 @@
     --fc-error: #f87171;
     --fc-error-container: #521818;
     --fc-on-error-container: #fee2e2;
-    --fc-destructive: #ff453a;
   }
 }

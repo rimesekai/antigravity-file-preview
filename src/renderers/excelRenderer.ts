@@ -2,6 +2,12 @@ import * as XLSX from 'xlsx';
 import type { PreviewRenderer, PreviewStateInfo } from '../types/preview';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { onLocaleChange, tr } from '../utils/i18n';
+import {
+  clamp,
+  isEditableTarget,
+  isRendererShortcutActive,
+  roundZoom,
+} from '../utils/rendererCommon';
 
 const MIN_ZOOM = 0.5;
 const MAX_ZOOM = 2.0;
@@ -11,6 +17,8 @@ const MAX_RENDER_ROWS_HARD = 20000;
 const MAX_INITIAL_COLS = 100;
 const COL_BATCH_SIZE = 100;
 const MAX_RENDER_COLS_HARD = 500;
+const MAX_INITIAL_CELLS = 25_000;
+const MAX_HARD_CELLS = 120_000;
 const DEFAULT_COL_WIDTH_PX = 110;
 const MIN_COL_WIDTH_PX = 64;
 const MAX_COL_WIDTH_PX = 360;
@@ -43,13 +51,6 @@ interface SelectedCellInfo {
   endC: number;
   addr: string;
   displayRef: string;
-}
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) return false;
-  if (target.isContentEditable) return true;
-  const tag = target.tagName;
-  return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
 
 function hasCellContent(cell: XLSX.CellObject | undefined): boolean {
@@ -117,14 +118,6 @@ function getEffectiveSheetBounds(sheet: XLSX.WorkSheet | undefined): {
   };
 }
 
-function clamp(value: number, min: number, max: number): number {
-  return Math.min(max, Math.max(min, value));
-}
-
-function roundZoom(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
 function cellKey(r: number, c: number): string {
   return `${r},${c}`;
 }
@@ -132,11 +125,25 @@ function cellKey(r: number, c: number): string {
 function decodeDelimitedText(buffer: ArrayBuffer): string {
   const bytes = new Uint8Array(buffer);
   let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-  } catch {
-    text = new TextDecoder('gb18030').decode(bytes);
+
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    text = new TextDecoder('utf-16le').decode(bytes);
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    text = new TextDecoder('utf-16be').decode(bytes);
+  } else if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    text = new TextDecoder('utf-8').decode(bytes);
+  } else {
+    try {
+      text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    } catch {
+      try {
+        text = new TextDecoder('gb18030').decode(bytes);
+      } catch {
+        text = new TextDecoder('utf-8').decode(bytes);
+      }
+    }
   }
+
   if (text.charCodeAt(0) === 0xfeff) {
     text = text.slice(1);
   }
@@ -203,6 +210,19 @@ export function createExcelRenderer(): PreviewRenderer {
   let colHeaderEls: HTMLTableCellElement[] = [];
   let rowHeaderEls: HTMLTableCellElement[] = [];
   let mergeSpanByKey = new Map<string, MergeSpanInfo>();
+  const highlightedCells = new Set<HTMLTableCellElement>();
+  const activeHeaderEls = new Set<HTMLElement>();
+
+  let lastBannerState: {
+    sheetName: string;
+    totalRows: number;
+    totalCols: number;
+    renderRows: number;
+    renderCols: number;
+  } | null = null;
+  let lastEmptyState: { kind: 'none' | 'workbook' | 'sheet'; sheetName?: string } = {
+    kind: 'none',
+  };
 
   let lastBuffer: ArrayBuffer | null = null;
   let lastMeta: { name: string; path: string; ext: string } | null = null;
@@ -333,22 +353,34 @@ export function createExcelRenderer(): PreviewRenderer {
   }
 
   function updateHeaderHighlight(): void {
-    colHeaderEls.forEach((th, idx) => {
-      const active =
-        selectedCell !== null &&
-        selectedCell.sheetIndex === currentSheetIndex &&
-        idx >= selectedCell.c &&
-        idx <= selectedCell.endC;
-      th.classList.toggle('is-active-header', active);
-    });
-    rowHeaderEls.forEach((th, idx) => {
-      const active =
-        selectedCell !== null &&
-        selectedCell.sheetIndex === currentSheetIndex &&
-        idx >= selectedCell.r &&
-        idx <= selectedCell.endR;
-      th.classList.toggle('is-active-header', active);
-    });
+    for (const el of activeHeaderEls) {
+      el.classList.remove('is-active-header');
+    }
+    activeHeaderEls.clear();
+
+    if (!selectedCell || selectedCell.sheetIndex !== currentSheetIndex) {
+      return;
+    }
+
+    const startC = Math.max(0, selectedCell.c);
+    const endC = Math.min(colHeaderEls.length - 1, selectedCell.endC);
+    for (let c = startC; c <= endC; c++) {
+      const th = colHeaderEls[c];
+      if (th) {
+        th.classList.add('is-active-header');
+        activeHeaderEls.add(th);
+      }
+    }
+
+    const startR = Math.max(0, selectedCell.r);
+    const endR = Math.min(rowHeaderEls.length - 1, selectedCell.endR);
+    for (let r = startR; r <= endR; r++) {
+      const th = rowHeaderEls[r];
+      if (th) {
+        th.classList.add('is-active-header');
+        activeHeaderEls.add(th);
+      }
+    }
   }
 
   function selectCellAt(r: number, c: number, syncScroll = false): void {
@@ -406,9 +438,10 @@ export function createExcelRenderer(): PreviewRenderer {
   }
 
   function applySearchHighlightsToCurrentSheet(): void {
-    for (const td of cellElementMap.values()) {
+    for (const td of highlightedCells) {
       td.classList.remove('fp-excel-search-hit', 'is-active');
     }
+    highlightedCells.clear();
 
     if (!searchQuery || searchMatches.length === 0) return;
 
@@ -418,6 +451,7 @@ export function createExcelRenderer(): PreviewRenderer {
       const td = cellElementMap.get(cellKey(match.r, match.c));
       if (!td) continue;
       td.classList.add('fp-excel-search-hit');
+      highlightedCells.add(td);
       if (
         activeMatch &&
         activeMatch.sheetIndex === match.sheetIndex &&
@@ -462,6 +496,7 @@ export function createExcelRenderer(): PreviewRenderer {
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'fp-excel-sheet-tab';
+      btn.setAttribute('role', 'tab');
       btn.dataset.sheetIndex = String(idx);
       const isActive = idx === currentSheetIndex;
       btn.classList.toggle('is-active', isActive);
@@ -475,6 +510,18 @@ export function createExcelRenderer(): PreviewRenderer {
     activeTab?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
   }
 
+  function getRowLimitsForCols(colCount: number): {
+    initialRows: number;
+    rowStep: number;
+    hardRows: number;
+  } {
+    const safeCols = Math.max(1, colCount);
+    const initialRows = clamp(Math.floor(MAX_INITIAL_CELLS / safeCols), 50, MAX_INITIAL_ROWS);
+    const rowStep = clamp(Math.floor(MAX_INITIAL_CELLS / safeCols), 50, ROW_BATCH_SIZE);
+    const hardRows = clamp(Math.floor(MAX_HARD_CELLS / safeCols), initialRows, MAX_RENDER_ROWS_HARD);
+    return { initialRows, rowStep, hardRows };
+  }
+
   function renderBanner(
     sheetName: string,
     totalRows: number,
@@ -486,16 +533,29 @@ export function createExcelRenderer(): PreviewRenderer {
     const rowsTruncated = renderRows < totalRows;
     const colsTruncated = renderCols < totalCols;
     if (!rowsTruncated && !colsTruncated) {
+      lastBannerState = null;
       bannerEl.hidden = true;
       bannerEl.innerHTML = '';
       return;
     }
 
-    const rowCap = Math.min(totalRows, MAX_RENDER_ROWS_HARD);
-    const colCap = Math.min(totalCols, MAX_RENDER_COLS_HARD);
+    lastBannerState = { sheetName, totalRows, totalCols, renderRows, renderCols };
+
+    const { rowStep, hardRows } = getRowLimitsForCols(renderCols);
+    const rowCap = Math.min(totalRows, hardRows);
+    const hardColsForRows = clamp(
+      Math.floor(MAX_HARD_CELLS / Math.max(1, renderRows)),
+      1,
+      MAX_RENDER_COLS_HARD,
+    );
+    const colCap = Math.min(totalCols, Math.max(renderCols, hardColsForRows));
+    const colStep = clamp(Math.floor(MAX_INITIAL_CELLS / Math.max(1, renderRows)), 20, COL_BATCH_SIZE);
     const canExpandRows = renderRows < rowCap;
     const canExpandCols = renderCols < colCap;
-    const hitHardCap = renderRows >= MAX_RENDER_ROWS_HARD || renderCols >= MAX_RENDER_COLS_HARD;
+    const hitHardCap =
+      (rowsTruncated && !canExpandRows) ||
+      (colsTruncated && !canExpandCols) ||
+      renderRows * renderCols >= MAX_HARD_CELLS;
 
     bannerEl.hidden = false;
     bannerEl.innerHTML = '';
@@ -527,7 +587,7 @@ export function createExcelRenderer(): PreviewRenderer {
       actionsEl.className = 'fp-excel-banner-actions';
 
       if (canExpandRows) {
-        const nextRowLimit = Math.min(rowCap, renderRows + ROW_BATCH_SIZE);
+        const nextRowLimit = Math.min(rowCap, renderRows + rowStep);
         const deltaRows = nextRowLimit - renderRows;
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -546,7 +606,7 @@ export function createExcelRenderer(): PreviewRenderer {
       }
 
       if (canExpandCols) {
-        const nextColLimit = Math.min(colCap, renderCols + COL_BATCH_SIZE);
+        const nextColLimit = Math.min(colCap, renderCols + colStep);
         const deltaCols = nextColLimit - renderCols;
         const btn = document.createElement('button');
         btn.type = 'button';
@@ -577,6 +637,8 @@ export function createExcelRenderer(): PreviewRenderer {
     colHeaderEls = [];
     rowHeaderEls = [];
     mergeSpanByKey.clear();
+    highlightedCells.clear();
+    activeHeaderEls.clear();
   }
 
   function renderCurrentSheet(preserveScroll = false): void {
@@ -589,6 +651,8 @@ export function createExcelRenderer(): PreviewRenderer {
     if (sheetNames.length === 0) {
       currentRowCount = 0;
       currentColCount = 0;
+      lastBannerState = null;
+      lastEmptyState = { kind: 'workbook' };
       if (bannerEl) {
         bannerEl.hidden = true;
         bannerEl.innerHTML = '';
@@ -610,6 +674,8 @@ export function createExcelRenderer(): PreviewRenderer {
     currentColCount = totalCols;
 
     if (!sheet || totalRows === 0 || totalCols === 0) {
+      lastBannerState = null;
+      lastEmptyState = { kind: 'sheet', sheetName };
       if (bannerEl) {
         bannerEl.hidden = true;
         bannerEl.innerHTML = '';
@@ -622,16 +688,19 @@ export function createExcelRenderer(): PreviewRenderer {
       return;
     }
 
-    const rowLimit = Math.min(
-      MAX_RENDER_ROWS_HARD,
-      expandedRowsLimitBySheet.get(sheetName) ?? MAX_INITIAL_ROWS,
-    );
+    lastEmptyState = { kind: 'none' };
+
     const colLimit = Math.min(
       MAX_RENDER_COLS_HARD,
       expandedColsLimitBySheet.get(sheetName) ?? MAX_INITIAL_COLS,
     );
-    const renderRows = Math.min(totalRows, rowLimit);
     const renderCols = Math.min(totalCols, colLimit);
+    const { initialRows, hardRows } = getRowLimitsForCols(renderCols);
+    const rowLimit = Math.min(
+      hardRows,
+      expandedRowsLimitBySheet.get(sheetName) ?? initialRows,
+    );
+    const renderRows = Math.min(totalRows, rowLimit);
 
     renderBanner(sheetName, totalRows, totalCols, renderRows, renderCols);
 
@@ -802,20 +871,9 @@ export function createExcelRenderer(): PreviewRenderer {
     let needRerender = false;
 
     if (targetSheetName) {
-      const currentRowLimit = Math.min(
-        MAX_RENDER_ROWS_HARD,
-        expandedRowsLimitBySheet.get(targetSheetName) ?? MAX_INITIAL_ROWS,
-      );
-      if (match.r >= currentRowLimit && match.r < MAX_RENDER_ROWS_HARD) {
-        const neededRows = Math.min(
-          MAX_RENDER_ROWS_HARD,
-          Math.ceil((match.r + 1) / ROW_BATCH_SIZE) * ROW_BATCH_SIZE,
-        );
-        expandedRowsLimitBySheet.set(targetSheetName, neededRows);
-        needRerender = true;
-      }
-
-      const currentColLimit = Math.min(
+      const targetSheet = workbook.Sheets[targetSheetName];
+      const targetBounds = getEffectiveSheetBounds(targetSheet);
+      let currentColLimit = Math.min(
         MAX_RENDER_COLS_HARD,
         expandedColsLimitBySheet.get(targetSheetName) ?? MAX_INITIAL_COLS,
       );
@@ -825,6 +883,22 @@ export function createExcelRenderer(): PreviewRenderer {
           Math.ceil((match.c + 1) / COL_BATCH_SIZE) * COL_BATCH_SIZE,
         );
         expandedColsLimitBySheet.set(targetSheetName, neededCols);
+        currentColLimit = neededCols;
+        needRerender = true;
+      }
+
+      const effectiveCols = Math.max(1, Math.min(targetBounds.totalCols || currentColLimit, currentColLimit));
+      const { initialRows, rowStep, hardRows } = getRowLimitsForCols(effectiveCols);
+      const currentRowLimit = Math.min(
+        hardRows,
+        expandedRowsLimitBySheet.get(targetSheetName) ?? initialRows,
+      );
+      if (match.r >= currentRowLimit && match.r < hardRows) {
+        const neededRows = Math.min(
+          hardRows,
+          Math.ceil((match.r + 1) / rowStep) * rowStep,
+        );
+        expandedRowsLimitBySheet.set(targetSheetName, neededRows);
         needRerender = true;
       }
     }
@@ -856,10 +930,41 @@ export function createExcelRenderer(): PreviewRenderer {
     if (totalRows === 0 || totalCols === 0) return;
 
     // 搜索边界与最大可渲染行列上限对齐，确保每条命中均能展开网格并高亮聚焦
-    const endR = Math.min(totalRows - 1, MAX_RENDER_ROWS_HARD - 1);
     const endC = Math.min(totalCols - 1, MAX_RENDER_COLS_HARD - 1);
+    const { hardRows } = getRowLimitsForCols(endC + 1);
+    const endR = Math.min(totalRows - 1, hardRows - 1);
     const totalCells = (endR + 1) * (endC + 1);
 
+    // 预建合并单元格覆盖映射：若命中被合并覆盖的子格，归一化到左上角主格并去重
+    const mergedToMaster = new Map<string, { r: number; c: number; addr: string }>();
+    const merges = sheet['!merges'] ?? [];
+    for (const m of merges) {
+      if (m.e.r < 0 || m.e.c < 0 || m.s.r > endR || m.s.c > endC) continue;
+      const startR = Math.max(0, m.s.r);
+      const startC = Math.max(0, m.s.c);
+      const mergeEndR = Math.min(endR, m.e.r);
+      const mergeEndC = Math.min(endC, m.e.c);
+      const rowSpan = mergeEndR - startR + 1;
+      const colSpan = mergeEndC - startC + 1;
+      if (rowSpan * colSpan <= 1 || rowSpan > 1000 || colSpan > 200) continue;
+
+      const master = {
+        r: startR,
+        c: startC,
+        addr: XLSX.utils.encode_cell({ r: startR, c: startC }),
+      };
+      for (let r = startR; r <= mergeEndR; r++) {
+        for (let c = startC; c <= mergeEndC; c++) {
+          if (r === startR && c === startC) continue;
+          const k = cellKey(r, c);
+          if (!mergedToMaster.has(k)) {
+            mergedToMaster.set(k, master);
+          }
+        }
+      }
+    }
+
+    const seenKeys = new Set<string>();
     const checkCell = (r: number, c: number, addr: string, cell: XLSX.CellObject | undefined) => {
       if (!cell) return;
       const displayText = getCellDisplayText(cell);
@@ -868,7 +973,14 @@ export function createExcelRenderer(): PreviewRenderer {
         (displayText && displayText.toLowerCase().includes(queryLower)) ||
         (formulaText && formulaText.toLowerCase().includes(queryLower))
       ) {
-        out.push({ sheetIndex, r, c, addr });
+        const master = mergedToMaster.get(cellKey(r, c));
+        const targetR = master ? master.r : r;
+        const targetC = master ? master.c : c;
+        const targetAddr = master ? master.addr : addr;
+        const dedupeKey = cellKey(targetR, targetC);
+        if (seenKeys.has(dedupeKey)) return;
+        seenKeys.add(dedupeKey);
+        out.push({ sheetIndex, r: targetR, c: targetC, addr: targetAddr });
       }
     };
 
@@ -973,6 +1085,7 @@ export function createExcelRenderer(): PreviewRenderer {
 
   function handleKeyDown(e: KeyboardEvent): void {
     if (destroyed || !rootEl) return;
+    if (!isRendererShortcutActive(rootEl)) return;
     if (e.defaultPrevented || e.isComposing) return;
     if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
     if (e.key.toLowerCase() !== 'c') return;
@@ -985,6 +1098,86 @@ export function createExcelRenderer(): PreviewRenderer {
     if (!copyFeedbackText) return;
     e.preventDefault();
     void handleCopyClick();
+  }
+
+  function refreshFromSource(
+    buffer: ArrayBuffer,
+    meta: { name: string; path: string; ext: string },
+  ): void {
+    if (destroyed) return;
+
+    const prevSheetIndex = currentSheetIndex;
+    const prevSheetCount = workbook?.SheetNames.length ?? 0;
+    const prevSheetName = workbook?.SheetNames[prevSheetIndex];
+    const prevSelected = selectedCell ? { ...selectedCell } : null;
+
+    // 先解析成功后再覆盖 lastBuffer / lastMeta / workbook，避免坏文件破坏既有画面
+    const nextWorkbook = parseWorkbook(buffer, meta);
+    lastBuffer = buffer;
+    lastMeta = meta;
+    workbook = nextWorkbook;
+
+    const nextSheetNames = workbook.SheetNames;
+
+    if (nextSheetNames.length === 0) {
+      currentSheetIndex = 0;
+      selectedCell = null;
+    } else if (prevSheetName && nextSheetNames.includes(prevSheetName)) {
+      currentSheetIndex = nextSheetNames.indexOf(prevSheetName);
+    } else if (prevSheetCount > 0) {
+      currentSheetIndex = clamp(prevSheetIndex, 0, nextSheetNames.length - 1);
+    } else {
+      currentSheetIndex = 0;
+    }
+
+    if (nextSheetNames.length > 0 && prevSelected && prevSelected.sheetIndex === prevSheetIndex) {
+      const activeSheet = workbook.Sheets[nextSheetNames[currentSheetIndex]];
+      const bounds = getEffectiveSheetBounds(activeSheet);
+      if (prevSelected.r < bounds.totalRows && prevSelected.c < bounds.totalCols) {
+        selectedCell = {
+          ...prevSelected,
+          sheetIndex: currentSheetIndex,
+        };
+      } else {
+        selectedCell = null;
+      }
+    } else {
+      selectedCell = null;
+    }
+
+    if (searchQuery) {
+      const queryLower = searchQuery.toLowerCase();
+      const found: SearchMatchItem[] = [];
+      for (let i = 0; i < nextSheetNames.length; i++) {
+        const sheet = workbook.Sheets[nextSheetNames[i]];
+        if (sheet) {
+          collectSheetMatches(sheet, i, queryLower, found);
+        }
+      }
+      searchMatches = found;
+      activeMatchIndex = found.length > 0 ? clamp(activeMatchIndex, 0, found.length - 1) : -1;
+    }
+
+    clearCopyFeedback();
+    renderCurrentSheet(true);
+    if (selectedCell && selectedCell.sheetIndex === currentSheetIndex) {
+      // 同步更新刷新后的单元格选中区间与公式栏内容
+      selectCellAt(selectedCell.r, selectedCell.c, false);
+    }
+    emitState();
+  }
+
+  function cleanupMountedListeners(): void {
+    stopLocaleSync?.();
+    stopLocaleSync = null;
+    clearCopyFeedback();
+    window.removeEventListener('keydown', handleKeyDown);
+    if (viewportEl) {
+      viewportEl.removeEventListener('click', handleViewportClick);
+    }
+    if (sheetBarEl) {
+      sheetBarEl.removeEventListener('click', handleSheetBarClick);
+    }
   }
 
   function goToPage(page: number): void {
@@ -1010,6 +1203,8 @@ export function createExcelRenderer(): PreviewRenderer {
 
   return {
     mount(container: HTMLElement): void {
+      cleanupMountedListeners();
+      resetGridRefs();
       if (destroyed) {
         destroyed = false;
       }
@@ -1056,10 +1251,27 @@ export function createExcelRenderer(): PreviewRenderer {
         if (copyFeedbackTimer === null && copyBtnEl) {
           copyBtnEl.textContent = tr('复制', 'Copy');
         }
-        if (workbook) {
-          renderCurrentSheet(true);
-        } else {
-          updateFormulaBar();
+        updateFormulaBar();
+        if (lastBannerState) {
+          renderBanner(
+            lastBannerState.sheetName,
+            lastBannerState.totalRows,
+            lastBannerState.totalCols,
+            lastBannerState.renderRows,
+            lastBannerState.renderCols,
+          );
+        }
+        if (lastEmptyState.kind === 'workbook') {
+          renderEmptyState(
+            tr('工作簿为空', 'Empty Workbook'),
+            tr('当前文件不包含任何工作表', 'This file contains no sheets.'),
+          );
+        } else if (lastEmptyState.kind === 'sheet') {
+          const sheetName = lastEmptyState.sheetName ?? '';
+          renderEmptyState(
+            tr('空工作表', 'Empty Sheet'),
+            tr(`工作表「${sheetName}」暂无单元格数据`, `Sheet "${sheetName}" has no cell data.`),
+          );
         }
       });
 
@@ -1104,67 +1316,12 @@ export function createExcelRenderer(): PreviewRenderer {
     },
 
     async reloadBuffer(buffer: ArrayBuffer, meta: { name: string; path: string; ext: string }): Promise<void> {
-      lastBuffer = buffer;
-      lastMeta = meta;
-      await this.refresh?.();
+      refreshFromSource(buffer, meta);
     },
 
     async refresh(): Promise<void> {
       if (!lastBuffer || !lastMeta || destroyed) return;
-
-      const prevSheetCount = workbook?.SheetNames.length ?? 0;
-      const prevSheetName = workbook?.SheetNames[currentSheetIndex];
-      const prevSelected = selectedCell ? { ...selectedCell } : null;
-
-      workbook = parseWorkbook(lastBuffer, lastMeta);
-      const nextSheetNames = workbook.SheetNames;
-
-      if (nextSheetNames.length === 0) {
-        currentSheetIndex = 0;
-        selectedCell = null;
-      } else if (prevSheetName && nextSheetNames.includes(prevSheetName)) {
-        currentSheetIndex = nextSheetNames.indexOf(prevSheetName);
-      } else if (prevSheetCount > 0) {
-        currentSheetIndex = clamp(currentSheetIndex, 0, nextSheetNames.length - 1);
-      } else {
-        currentSheetIndex = 0;
-      }
-
-      if (nextSheetNames.length > 0 && prevSelected && prevSelected.sheetIndex === currentSheetIndex) {
-        const activeSheet = workbook.Sheets[nextSheetNames[currentSheetIndex]];
-        const bounds = getEffectiveSheetBounds(activeSheet);
-        if (prevSelected.r < bounds.totalRows && prevSelected.c < bounds.totalCols) {
-          selectedCell = {
-            ...prevSelected,
-            sheetIndex: currentSheetIndex,
-          };
-        } else {
-          selectedCell = null;
-        }
-      } else {
-        selectedCell = null;
-      }
-
-      if (searchQuery) {
-        const queryLower = searchQuery.toLowerCase();
-        const found: SearchMatchItem[] = [];
-        for (let i = 0; i < nextSheetNames.length; i++) {
-          const sheet = workbook.Sheets[nextSheetNames[i]];
-          if (sheet) {
-            collectSheetMatches(sheet, i, queryLower, found);
-          }
-        }
-        searchMatches = found;
-        activeMatchIndex = found.length > 0 ? clamp(activeMatchIndex, 0, found.length - 1) : -1;
-      }
-
-      clearCopyFeedback();
-      renderCurrentSheet(true);
-      if (selectedCell && selectedCell.sheetIndex === currentSheetIndex) {
-        // 同步更新刷新后的单元格选中区间与公式栏内容
-        selectCellAt(selectedCell.r, selectedCell.c, false);
-      }
-      emitState();
+      refreshFromSource(lastBuffer, lastMeta);
     },
 
     setZoom(zoom: number | 'fit'): void {
@@ -1240,22 +1397,14 @@ export function createExcelRenderer(): PreviewRenderer {
 
     destroy(): void {
       destroyed = true;
-      stopLocaleSync?.();
-      stopLocaleSync = null;
-      clearCopyFeedback();
-      window.removeEventListener('keydown', handleKeyDown);
-
-      if (viewportEl) {
-        viewportEl.removeEventListener('click', handleViewportClick);
-      }
-      if (sheetBarEl) {
-        sheetBarEl.removeEventListener('click', handleSheetBarClick);
-      }
+      cleanupMountedListeners();
       if (rootEl) {
         rootEl.remove();
       }
 
       resetGridRefs();
+      lastBannerState = null;
+      lastEmptyState = { kind: 'none' };
       rootEl = null;
       formulaBarEl = null;
       cellRefEl = null;

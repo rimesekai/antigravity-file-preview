@@ -1,4 +1,13 @@
-import { DOCX_SECTION_END_CLASS_PREFIX } from './docxPageFields';
+import {
+  DOCX_SECTION_END_CLASS_PREFIX,
+  getPageSections,
+  resolveSectionIndexStep,
+  xmlAttr,
+  xmlChildElements,
+  xmlFirstChild,
+  xmlLocalName,
+  type XmlElementLike,
+} from './docxDomUtils';
 
 export const DOCX_KEEP_NEXT_CLASS = 'fp-docx-keep-next';
 export const DOCX_KEEP_LINES_CLASS = 'fp-docx-keep-lines';
@@ -80,6 +89,7 @@ export interface DocxPaginationMeasurer {
 export interface PaginateDocxOptions {
   renderHeaderFooterTemplates?: (sectProps: any) => Promise<DocxHeaderFooterTemplates | null>;
   measurer?: DocxPaginationMeasurer;
+  isCancelled?: () => boolean;
 }
 
 function appendClassName(node: { className?: string }, cls: string): void {
@@ -137,50 +147,150 @@ interface XmlTrRowFlags {
   tblHeader: boolean;
 }
 
-function isXmlTrPrFlagEnabled(prop: any): boolean {
-  const val = getXmlAttr(prop, ['w:val', 'val']);
+interface CollectedXmlTables {
+  mainTables: XmlTrRowFlags[][];
+  txbxTables: XmlTrRowFlags[][];
+}
+
+function isXmlTrPrFlagEnabled(prop: XmlElementLike): boolean {
+  const val = xmlAttr(prop, ['w:val', 'val']);
   const lowered = val?.trim().toLowerCase();
   return lowered !== '0' && lowered !== 'false' && lowered !== 'off';
 }
 
-function collectXmlTrRowFlags(doc: any): XmlTrRowFlags[] {
-  const rootEl = doc?.documentPart?._xmlDocument?.firstElementChild;
-  if (!rootEl || !rootEl.children) return [];
-
-  let xmlBody: any = null;
-  for (const child of Array.from(rootEl.children as ArrayLike<any>)) {
-    if (getLocalXmlName(child) === 'body') {
-      xmlBody = child;
-      break;
+function parseXmlTrFlags(trEl: XmlElementLike): XmlTrRowFlags {
+  let cantSplit = false;
+  let tblHeader = false;
+  for (const ch of xmlChildElements(trEl, 'trPr')) {
+    for (const prop of xmlChildElements(ch)) {
+      const propName = xmlLocalName(prop);
+      if (propName === 'cantSplit') {
+        cantSplit = isXmlTrPrFlagEnabled(prop);
+      } else if (propName === 'tblHeader') {
+        tblHeader = isXmlTrPrFlagEnabled(prop);
+      }
     }
   }
-  if (!xmlBody) return [];
+  return { cantSplit, tblHeader };
+}
 
-  const flags: XmlTrRowFlags[] = [];
-  const walkXml = (el: any): void => {
-    if (!el || !el.children) return;
-    if (getLocalXmlName(el) === 'tr') {
-      let cantSplit = false;
-      let tblHeader = false;
-      for (const ch of Array.from(el.children as ArrayLike<any>)) {
-        if (getLocalXmlName(ch) !== 'trPr' || !ch.children) continue;
-        for (const prop of Array.from(ch.children as ArrayLike<any>)) {
-          const propName = getLocalXmlName(prop);
-          if (propName === 'cantSplit') {
-            cantSplit = isXmlTrPrFlagEnabled(prop);
-          } else if (propName === 'tblHeader') {
-            tblHeader = isXmlTrPrFlagEnabled(prop);
-          }
-        }
+function shouldSkipXmlNode(name: string): boolean {
+  return name === 'del' || name === 'moveFrom' || name.endsWith('PrChange');
+}
+
+function collectXmlTableRowFlags(doc: any): CollectedXmlTables {
+  const mainTables: XmlTrRowFlags[][] = [];
+  const txbxTables: XmlTrRowFlags[][] = [];
+
+  const rootEl = doc?.documentPart?._xmlDocument?.firstElementChild as XmlElementLike | undefined;
+  if (!rootEl) return { mainTables, txbxTables };
+
+  const xmlBody = xmlFirstChild(rootEl, 'body');
+  if (!xmlBody) return { mainTables, txbxTables };
+
+  const collectDirectRowsOfTable = (
+    container: XmlElementLike,
+    rowsOut: XmlTrRowFlags[],
+    rowElsOut: XmlElementLike[],
+  ): void => {
+    for (const ch of xmlChildElements(container)) {
+      const name = xmlLocalName(ch);
+      if (shouldSkipXmlNode(name)) continue;
+      if (name === 'AlternateContent') {
+        // 与 docx-preview 一致：仅走 Fallback 分支
+        const fallback = xmlFirstChild(ch, 'Fallback');
+        if (fallback) collectDirectRowsOfTable(fallback, rowsOut, rowElsOut);
+        continue;
       }
-      flags.push({ cantSplit, tblHeader });
-    }
-    for (const ch of Array.from(el.children as ArrayLike<any>)) {
-      walkXml(ch);
+      if (name === 'tr') {
+        rowsOut.push(parseXmlTrFlags(ch));
+        rowElsOut.push(ch);
+        continue;
+      }
+      if (name === 'sdt') {
+        const sdtContent = xmlFirstChild(ch, 'sdtContent');
+        if (sdtContent) collectDirectRowsOfTable(sdtContent, rowsOut, rowElsOut);
+        continue;
+      }
+      if (name === 'ins' || name === 'customXml') {
+        collectDirectRowsOfTable(ch, rowsOut, rowElsOut);
+      }
     }
   };
-  walkXml(xmlBody);
-  return flags;
+
+  const walkXml = (el: XmlElementLike, inTextBox: boolean): void => {
+    for (const ch of xmlChildElements(el)) {
+      const name = xmlLocalName(ch);
+      if (shouldSkipXmlNode(name)) continue;
+      if (name === 'AlternateContent') {
+        const fallback = xmlFirstChild(ch, 'Fallback');
+        if (fallback) walkXml(fallback, inTextBox);
+        continue;
+      }
+      if (name === 'txbxContent') {
+        walkXml(ch, true);
+        continue;
+      }
+      if (name === 'tbl') {
+        const rowFlags: XmlTrRowFlags[] = [];
+        const rowEls: XmlElementLike[] = [];
+        collectDirectRowsOfTable(ch, rowFlags, rowEls);
+        (inTextBox ? txbxTables : mainTables).push(rowFlags);
+        // 按文档前序继续扫描各单元格内可能嵌套的表格
+        for (const trEl of rowEls) {
+          walkXml(trEl, inTextBox);
+        }
+        continue;
+      }
+      walkXml(ch, inTextBox);
+    }
+  };
+
+  walkXml(xmlBody, false);
+  return { mainTables, txbxTables };
+}
+
+function applyXmlRowFlagsToTables(
+  astTables: Array<Array<Record<string, any>>>,
+  xmlTables: XmlTrRowFlags[][],
+): void {
+  if (astTables.length === 0 || xmlTables.length === 0) return;
+
+  if (astTables.length === xmlTables.length) {
+    for (let t = 0; t < astTables.length; t += 1) {
+      const astRows = astTables[t];
+      const xmlRows = xmlTables[t];
+      if (astRows.length !== xmlRows.length) continue;
+      for (let r = 0; r < astRows.length; r += 1) {
+        if (xmlRows[r].cantSplit) {
+          appendClassName(astRows[r], DOCX_TR_CANT_SPLIT_CLASS);
+        }
+        if (xmlRows[r].tblHeader) {
+          appendClassName(astRows[r], DOCX_TBL_HEADER_CLASS);
+        }
+      }
+    }
+    return;
+  }
+
+  // 若表数量出现偶发失配，按顺序贪心匹配行数一致的表，防止单表异常拖垮整篇文档
+  let xmlCursor = 0;
+  for (const astRows of astTables) {
+    for (let j = xmlCursor; j < xmlTables.length; j += 1) {
+      if (xmlTables[j].length === astRows.length) {
+        for (let r = 0; r < astRows.length; r += 1) {
+          if (xmlTables[j][r].cantSplit) {
+            appendClassName(astRows[r], DOCX_TR_CANT_SPLIT_CLASS);
+          }
+          if (xmlTables[j][r].tblHeader) {
+            appendClassName(astRows[r], DOCX_TBL_HEADER_CLASS);
+          }
+        }
+        xmlCursor = j + 1;
+        break;
+      }
+    }
+  }
 }
 
 /**
@@ -211,18 +321,20 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
     }
   }
 
-  const rowNodes: Array<Record<string, any>> = [];
+  const astMainTables: Array<Array<Record<string, any>>> = [];
+  const astTxbxTables: Array<Array<Record<string, any>>> = [];
   const visited = new WeakSet<object>();
-  const walkBody = (node: unknown, inTable = false): void => {
+  const walkBody = (node: unknown, inTable = false, inTextBox = false): void => {
     if (!node || typeof node !== 'object' || visited.has(node)) return;
     visited.add(node);
 
     if (Array.isArray(node)) {
-      for (const item of node) walkBody(item, inTable);
+      for (const item of node) walkBody(item, inTable, inTextBox);
       return;
     }
 
     const rec = node as Record<string, any>;
+    const nextInTextBox = inTextBox || rec.type === 'vmlElement';
     if (rec.type === 'break' && rec.break === 'lastRenderedPageBreak' && !inTable) {
       hasLastRenderedPageBreak = true;
     } else if (rec.type === 'paragraph') {
@@ -235,8 +347,12 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
       if (keepLines) {
         appendClassName(rec, DOCX_KEEP_LINES_CLASS);
       }
+    } else if (rec.type === 'table' && Array.isArray(rec.children)) {
+      const directRows = rec.children.filter(
+        (ch: any) => ch && typeof ch === 'object' && ch.type === 'row',
+      ) as Array<Record<string, any>>;
+      (nextInTextBox ? astTxbxTables : astMainTables).push(directRows);
     } else if (rec.type === 'row') {
-      rowNodes.push(rec);
       if (rec.isHeader === true) {
         appendClassName(rec, DOCX_TBL_HEADER_CLASS);
       }
@@ -244,23 +360,17 @@ export function collectDocxPaginationMeta(doc: any): DocxPaginationMeta {
 
     if (Array.isArray(rec.children)) {
       const nextInTable = inTable || rec.type === 'table';
-      for (const child of rec.children) walkBody(child, nextInTable);
+      for (const child of rec.children) walkBody(child, nextInTable, nextInTextBox);
     }
   };
 
   const body = doc.documentPart?.body;
   if (body) {
     walkBody(body);
-    const rowFlags = collectXmlTrRowFlags(doc);
-    if (rowFlags.length === rowNodes.length) {
-      for (let i = 0; i < rowNodes.length; i += 1) {
-        if (rowFlags[i].cantSplit) {
-          appendClassName(rowNodes[i], DOCX_TR_CANT_SPLIT_CLASS);
-        }
-        if (rowFlags[i].tblHeader) {
-          appendClassName(rowNodes[i], DOCX_TBL_HEADER_CLASS);
-        }
-      }
+    const { mainTables, txbxTables } = collectXmlTableRowFlags(doc);
+    applyXmlRowFlagsToTables(astMainTables, mainTables);
+    if (astTxbxTables.length === txbxTables.length) {
+      applyXmlRowFlagsToTables(astTxbxTables, txbxTables);
     }
     if (Array.isArray(body.children)) {
       for (const child of body.children) {
@@ -312,36 +422,6 @@ function isShortCaptionLikeParagraph(
   return metric.height <= Math.min(120, maxArticleHeightPx * 0.18);
 }
 
-function getLocalXmlName(node: { localName?: string; tagName?: string }): string {
-  if (node.localName) return node.localName;
-  const tag = node.tagName ?? '';
-  const idx = tag.indexOf(':');
-  return idx >= 0 ? tag.slice(idx + 1) : tag;
-}
-
-function getXmlAttr(
-  el: { getAttribute?: (name: string) => string | null; attributes?: ArrayLike<{ name: string; value: string }> },
-  names: string[],
-): string | null {
-  for (const name of names) {
-    const val = el.getAttribute?.(name);
-    if (val !== null && val !== undefined && val !== '') {
-      return val;
-    }
-  }
-  if (el.attributes) {
-    for (let i = 0; i < el.attributes.length; i += 1) {
-      const attr = el.attributes[i];
-      if (!attr) continue;
-      const local = attr.name.includes(':') ? attr.name.split(':').pop() : attr.name;
-      if (local && names.includes(local) && attr.value !== '') {
-        return attr.value;
-      }
-    }
-  }
-  return null;
-}
-
 function normalizeVmlColor(raw: string | null): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();
@@ -363,31 +443,24 @@ export function sanitizeDocxPageBackground(doc: any): void {
   const body = doc?.documentPart?.body;
   if (!body || typeof body !== 'object') return;
 
-  const rootEl = doc?.documentPart?._xmlDocument?.firstElementChild;
-  if (!rootEl || !rootEl.children) return;
+  const rootEl = doc?.documentPart?._xmlDocument?.firstElementChild as XmlElementLike | undefined;
+  if (!rootEl) return;
 
-  let bgEl: any = null;
-  for (const child of Array.from(rootEl.children as ArrayLike<any>)) {
-    if (getLocalXmlName(child) === 'background') {
-      bgEl = child;
-      break;
-    }
-  }
+  const bgEl = xmlFirstChild(rootEl, 'background');
   if (!bgEl) return;
 
   if (!body.cssStyle || typeof body.cssStyle !== 'object') {
     body.cssStyle = {};
   }
 
-  const wColor = getXmlAttr(bgEl, ['w:color', 'color']);
+  const wColor = xmlAttr(bgEl, ['w:color', 'color']);
   if (wColor?.trim().toLowerCase() === 'auto' && body.cssStyle['background-color'] === 'black') {
     delete body.cssStyle['background-color'];
   }
 
-  if (!body.cssStyle['background-color'] && bgEl.children) {
-    for (const child of Array.from(bgEl.children as ArrayLike<any>)) {
-      if (getLocalXmlName(child) !== 'background') continue;
-      const fillColor = normalizeVmlColor(getXmlAttr(child, ['fillcolor']));
+  if (!body.cssStyle['background-color']) {
+    for (const child of xmlChildElements(bgEl, 'background')) {
+      const fillColor = normalizeVmlColor(xmlAttr(child, ['fillcolor']));
       if (fillColor) {
         body.cssStyle['background-color'] = fillColor;
         break;
@@ -396,31 +469,106 @@ export function sanitizeDocxPageBackground(doc: any): void {
   }
 }
 
-function measureFontNormalRatio(
+function batchMeasureFontNormalRatios(
   stageEl: HTMLElement,
-  fontFamily: string,
+  fontFamilies: Iterable<string>,
   cache: Map<string, number>,
-): number | null {
-  const cached = cache.get(fontFamily);
-  if (cached !== undefined) return cached;
+): void {
   if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
-    return null;
+    return;
   }
-  const probe = document.createElement('span');
-  probe.style.position = 'absolute';
-  probe.style.visibility = 'hidden';
-  probe.style.pointerEvents = 'none';
-  probe.style.fontFamily = fontFamily;
-  probe.style.fontSize = '100px';
-  probe.style.lineHeight = 'normal';
-  probe.textContent = 'Ag';
-  stageEl.appendChild(probe);
-  const h = probe.getBoundingClientRect?.().height ?? 0;
-  probe.remove();
-  if (!Number.isFinite(h) || h < 50) return null;
-  const ratio = h / 100;
-  cache.set(fontFamily, ratio);
-  return ratio;
+  const missing: string[] = [];
+  for (const ff of fontFamilies) {
+    if (ff && !cache.has(ff)) {
+      missing.push(ff);
+    }
+  }
+  if (missing.length === 0) return;
+
+  const container = document.createElement('div');
+  container.style.position = 'absolute';
+  container.style.visibility = 'hidden';
+  container.style.pointerEvents = 'none';
+  container.style.left = '-99999px';
+  container.style.top = '0';
+
+  const probes: Array<{ fontFamily: string; el: HTMLElement }> = [];
+  for (const fontFamily of missing) {
+    const probe = document.createElement('span');
+    probe.style.display = 'inline-block';
+    probe.style.fontFamily = fontFamily;
+    probe.style.fontSize = '100px';
+    probe.style.lineHeight = 'normal';
+    probe.textContent = 'Ag';
+    container.appendChild(probe);
+    probes.push({ fontFamily, el: probe });
+  }
+
+  stageEl.appendChild(container);
+  try {
+    for (const { fontFamily, el } of probes) {
+      const h = el.getBoundingClientRect?.().height ?? 0;
+      if (Number.isFinite(h) && h >= 50) {
+        cache.set(fontFamily, h / 100);
+      }
+    }
+  } finally {
+    container.remove();
+  }
+}
+
+/**
+ * 判断将主 span 的 fontSize / fontFamily 同步到 <p> 是否会污染继承文本：
+ * 若 <p> 存在直接非空文本节点，或存在未声明显式 inline fontSize / fontFamily 的非空文本子节点，
+ * 则禁止同步对应属性，防止混合字号段落把普通正文放大成大号强调词。
+ */
+function analyzeParagraphFontSyncSafety(p: HTMLElement): {
+  canSyncFontSize: boolean;
+  canSyncFontFamily: boolean;
+} {
+  let hasNonEmptyText = false;
+  let canSyncFontSize = true;
+  let canSyncFontFamily = true;
+
+  const walk = (node: Node, hasSizeAncestor: boolean, hasFamilyAncestor: boolean): void => {
+    if (!canSyncFontSize && !canSyncFontFamily) return;
+    if (node.nodeType === 3) {
+      if ((node.nodeValue ?? '').trim().length > 0) {
+        hasNonEmptyText = true;
+        if (!hasSizeAncestor) canSyncFontSize = false;
+        if (!hasFamilyAncestor) canSyncFontFamily = false;
+      }
+      return;
+    }
+    if (node.nodeType !== 1) return;
+    const el = node as HTMLElement;
+    const tag = el.tagName?.toUpperCase();
+    if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT' || tag === 'MATH' || tag === 'SVG') {
+      return;
+    }
+
+    const nextSize = hasSizeAncestor || Boolean(el.style?.fontSize?.trim());
+    const nextFamily = hasFamilyAncestor || Boolean(el.style?.fontFamily?.trim());
+    const childNodes = el.childNodes;
+    if (!childNodes) return;
+    for (let i = 0; i < childNodes.length; i += 1) {
+      walk(childNodes[i], nextSize, nextFamily);
+      if (!canSyncFontSize && !canSyncFontFamily) return;
+    }
+  };
+
+  const childNodes = p.childNodes;
+  if (childNodes) {
+    for (let i = 0; i < childNodes.length; i += 1) {
+      walk(childNodes[i], false, false);
+      if (!canSyncFontSize && !canSyncFontFamily) break;
+    }
+  }
+
+  if (!hasNonEmptyText) {
+    return { canSyncFontSize: false, canSyncFontFamily: false };
+  }
+  return { canSyncFontSize, canSyncFontFamily };
 }
 
 function getParagraphDominantFont(p: HTMLElement): { fontSizePx: number; fontFamily: string } | null {
@@ -525,18 +673,142 @@ export function normalizeDocxAutoLineHeight(stageEl: HTMLElement): void {
     styleEl.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
   }
 
-  const fontRatioCache = new Map<string, number>();
+  if (!hasRealDomLayout) {
+    for (const p of paragraphs) {
+      if (p.getAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR) === '1') continue;
+      if (typeof p.closest === 'function' && p.closest('header, footer')) {
+        p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+        continue;
+      }
+
+      const rawLineHeight = p.style?.lineHeight?.trim() ?? '';
+      if (isImageOnlyParagraph(p)) {
+        if (!rawLineHeight) {
+          p.style.lineHeight = '1.2';
+        }
+        p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+        continue;
+      }
+
+      if (UNITLESS_LINE_HEIGHT_VALUE_RE.test(rawLineHeight)) {
+        const val = Number.parseFloat(rawLineHeight);
+        if (Number.isFinite(val) && val > 0) {
+          p.style.lineHeight = `${Number((val * WORD_AUTO_LINE_HEIGHT_RATIO).toFixed(3))}`;
+        }
+      }
+      p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+    }
+    return;
+  }
+
+  // 真实浏览器路径分 3 阶段执行：阶段 1 批量读 -> 阶段 2 单容器批量 probe -> 阶段 3 批量写，彻底消除 O(N) 回流
+  interface RealDomLineHeightPlan {
+    p: HTMLElement;
+    rawLineHeight: string;
+    isHeaderFooter: boolean;
+    isImageOnly: boolean;
+    domInfo: { fontSizePx: number; fontFamily: string } | null;
+    syncSafety: { canSyncFontSize: boolean; canSyncFontFamily: boolean };
+    rawFactor: number | null;
+    text: string;
+  }
+
+  const plans: RealDomLineHeightPlan[] = [];
+  const uniqueFontFamilies = new Set<string>();
 
   for (let i = 0; i < paragraphs.length; i += 1) {
     const p = paragraphs[i];
     if (p.getAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR) === '1') continue;
+
     if (typeof p.closest === 'function' && p.closest('header, footer')) {
-      p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+      plans.push({
+        p,
+        rawLineHeight: '',
+        isHeaderFooter: true,
+        isImageOnly: false,
+        domInfo: null,
+        syncSafety: { canSyncFontSize: false, canSyncFontFamily: false },
+        rawFactor: null,
+        text: '',
+      });
       continue;
     }
 
     const rawLineHeight = p.style?.lineHeight?.trim() ?? '';
     if (isImageOnlyParagraph(p)) {
+      plans.push({
+        p,
+        rawLineHeight,
+        isHeaderFooter: false,
+        isImageOnly: true,
+        domInfo: null,
+        syncSafety: { canSyncFontSize: false, canSyncFontFamily: false },
+        rawFactor: null,
+        text: '',
+      });
+      continue;
+    }
+
+    const snap = snapshots[i];
+    const pcsAfter = getSafeComputedStyle(p);
+    const lhAfter = pcsAfter?.lineHeight ?? '';
+    const domInfo = getParagraphDominantFont(p);
+    const syncSafety = domInfo
+      ? analyzeParagraphFontSyncSafety(p)
+      : { canSyncFontSize: false, canSyncFontFamily: false };
+
+    if (domInfo?.fontFamily) {
+      uniqueFontFamilies.add(domInfo.fontFamily);
+    }
+
+    let rawFactor: number | null = null;
+    if (UNITLESS_LINE_HEIGHT_VALUE_RE.test(snap.inlineLh)) {
+      rawFactor = Number.parseFloat(snap.inlineLh);
+    } else if (
+      lhAfter !== snap.lhBefore &&
+      snap.lhBefore !== 'normal' &&
+      snap.lhBefore.endsWith('px') &&
+      Number.isFinite(snap.fsBefore) &&
+      snap.fsBefore > 0
+    ) {
+      const computedFactor = Number.parseFloat(snap.lhBefore) / snap.fsBefore;
+      const inTableCell = typeof p.closest === 'function' && Boolean(p.closest('td, th'));
+      const matchesDocDefault =
+        docDefaultParaLineHeight !== null &&
+        Math.abs(computedFactor - docDefaultParaLineHeight) < 0.02;
+      if (inTableCell && matchesDocDefault && !hasNamedDocxStyleClass(p)) {
+        rawFactor = 1.0;
+      } else {
+        rawFactor = computedFactor;
+      }
+    }
+
+    plans.push({
+      p,
+      rawLineHeight,
+      isHeaderFooter: false,
+      isImageOnly: false,
+      domInfo,
+      syncSafety,
+      rawFactor,
+      text: (p.textContent ?? '').trim(),
+    });
+  }
+
+  // 阶段 2（批量 probe）：所有唯一 fontFamily 放进单个临时容器一次性测量
+  const fontRatioCache = new Map<string, number>();
+  batchMeasureFontNormalRatios(stageEl, uniqueFontFamilies, fontRatioCache);
+
+  // 阶段 3（批量写）：统一写入段落样式与归一化标记
+  for (const plan of plans) {
+    const { p, rawLineHeight, isHeaderFooter, isImageOnly, domInfo, syncSafety, rawFactor, text } = plan;
+
+    if (isHeaderFooter) {
+      p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+      continue;
+    }
+
+    if (isImageOnly) {
       if (!rawLineHeight) {
         p.style.lineHeight = '1.2';
       }
@@ -544,58 +816,26 @@ export function normalizeDocxAutoLineHeight(stageEl: HTMLElement): void {
       continue;
     }
 
-    if (hasRealDomLayout) {
-      const snap = snapshots[i];
-      const pcsAfter = getSafeComputedStyle(p);
-      const lhAfter = pcsAfter?.lineHeight ?? '';
-      const domInfo = getParagraphDominantFont(p);
-      const normalRatio = domInfo
-        ? measureFontNormalRatio(stageEl, domInfo.fontFamily, fontRatioCache)
-        : null;
-
-      if (domInfo) {
-        if (!p.style?.fontSize) {
-          p.style.fontSize = `${domInfo.fontSizePx}px`;
-        }
-        if (!p.style?.fontFamily && domInfo.fontFamily) {
-          p.style.fontFamily = domInfo.fontFamily;
-        }
+    if (domInfo) {
+      if (!p.style?.fontSize && syncSafety.canSyncFontSize) {
+        p.style.fontSize = `${domInfo.fontSizePx}px`;
       }
-
-      let rawFactor: number | null = null;
-      if (UNITLESS_LINE_HEIGHT_VALUE_RE.test(snap.inlineLh)) {
-        rawFactor = Number.parseFloat(snap.inlineLh);
-      } else if (
-        lhAfter !== snap.lhBefore &&
-        snap.lhBefore !== 'normal' &&
-        snap.lhBefore.endsWith('px') &&
-        Number.isFinite(snap.fsBefore) &&
-        snap.fsBefore > 0
-      ) {
-        const computedFactor = Number.parseFloat(snap.lhBefore) / snap.fsBefore;
-        const inTableCell = typeof p.closest === 'function' && Boolean(p.closest('td, th'));
-        const matchesDocDefault =
-          docDefaultParaLineHeight !== null &&
-          Math.abs(computedFactor - docDefaultParaLineHeight) < 0.02;
-        if (inTableCell && matchesDocDefault && !hasNamedDocxStyleClass(p)) {
-          rawFactor = 1.0;
-        } else {
-          rawFactor = computedFactor;
-        }
+      if (!p.style?.fontFamily && domInfo.fontFamily && syncSafety.canSyncFontFamily) {
+        p.style.fontFamily = domInfo.fontFamily;
       }
+    }
 
-      if (rawFactor !== null && rawFactor > 0 && domInfo && normalRatio !== null) {
-        const text = (p.textContent ?? '').trim();
-        let targetSingle = normalRatio;
-        if (LEGACY_CJK_FONT_RE.test(domInfo.fontFamily)) {
-          targetSingle = Math.max(normalRatio, WORD_AUTO_LINE_HEIGHT_RATIO);
-        } else if (CJK_FONT_RE.test(domInfo.fontFamily) || CJK_CHAR_RE.test(text)) {
-          targetSingle = normalRatio * WORD_AUTO_LINE_HEIGHT_RATIO;
-        }
-        p.style.lineHeight = `${Number((rawFactor * targetSingle).toFixed(3))}`;
-        p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
-        continue;
+    const normalRatio = domInfo?.fontFamily ? fontRatioCache.get(domInfo.fontFamily) ?? null : null;
+    if (rawFactor !== null && rawFactor > 0 && domInfo && normalRatio !== null) {
+      let targetSingle = normalRatio;
+      if (LEGACY_CJK_FONT_RE.test(domInfo.fontFamily)) {
+        targetSingle = Math.max(normalRatio, WORD_AUTO_LINE_HEIGHT_RATIO);
+      } else if (CJK_FONT_RE.test(domInfo.fontFamily) || CJK_CHAR_RE.test(text)) {
+        targetSingle = normalRatio * WORD_AUTO_LINE_HEIGHT_RATIO;
       }
+      p.style.lineHeight = `${Number((rawFactor * targetSingle).toFixed(3))}`;
+      p.setAttribute?.(LINE_HEIGHT_NORMALIZED_ATTR, '1');
+      continue;
     }
 
     if (UNITLESS_LINE_HEIGHT_VALUE_RE.test(rawLineHeight)) {
@@ -788,23 +1028,6 @@ function addClass(el: HTMLElement, cls: string): void {
   el.className = Array.from(parts).join(' ');
 }
 
-function findMaxEndedSectionIndex(sectionEl: HTMLElement): number | null {
-  if (typeof sectionEl.querySelectorAll !== 'function') return null;
-  const markers = sectionEl.querySelectorAll(`[class*="${DOCX_SECTION_END_CLASS_PREFIX}"]`);
-  let maxIdx: number | null = null;
-  for (const el of markers) {
-    const classes = el.classList ? Array.from(el.classList) : (el.className ?? '').split(/\s+/);
-    for (const cls of classes) {
-      if (!cls.startsWith(DOCX_SECTION_END_CLASS_PREFIX)) continue;
-      const parsed = Number.parseInt(cls.slice(DOCX_SECTION_END_CLASS_PREFIX.length), 10);
-      if (Number.isFinite(parsed) && (maxIdx === null || parsed > maxIdx)) {
-        maxIdx = parsed;
-      }
-    }
-  }
-  return maxIdx;
-}
-
 /**
  * 二分查找满足 height(unit) <= availableHeightPx 的最大切分单元索引（范围 [1, totalUnits - 1]）。
  * 若连第 1 个单元都超出可用高度，则返回 0。
@@ -907,7 +1130,7 @@ function collectParagraphSplitUnits(para: HTMLElement): {
     const el = node as Element;
     const tag = el.tagName?.toUpperCase();
     if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT') return;
-    if (tag === 'MATH' || tag === 'SVG') {
+    if (tag === 'MATH') {
       units.push({ kind: 'atomic', node: el, cumStart: cursor, cumEnd: cursor + 1 });
       cursor += 1;
       return;
@@ -965,15 +1188,105 @@ function setRangeBoundaryAtUnit(
   }
 }
 
-function hasVisibleInlineContent(root: Node): boolean {
-  const text = root.textContent ?? '';
-  if (text.replace(/[\s\u00a0\u200B\uFEFF]/g, '').length > 0) {
-    return true;
+const VISIBLE_NON_SPACE_RE = /[^\s\u00a0\u200B\uFEFF]/;
+
+function adjustUnitForSurrogatePair(units: ParagraphSplitUnit[], unitIdx: number): number {
+  for (const u of units) {
+    if (unitIdx <= u.cumStart) break;
+    if (unitIdx < u.cumEnd) {
+      if (u.kind === 'text') {
+        const localOffset = unitIdx - u.cumStart;
+        const text = u.node.nodeValue ?? '';
+        if (localOffset > 0) {
+          const prevCode = text.charCodeAt(localOffset - 1);
+          if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
+            return unitIdx - 1;
+          }
+        }
+      }
+      break;
+    }
   }
-  if (root instanceof Element || root instanceof DocumentFragment) {
-    return Boolean(root.querySelector('math, svg, img, canvas'));
+  return unitIdx;
+}
+
+function hasVisibleContentInUnits(
+  units: ParagraphSplitUnit[],
+  startUnit: number,
+  endUnit: number,
+): boolean {
+  if (endUnit <= startUnit) return false;
+  for (const u of units) {
+    if (u.cumEnd <= startUnit) continue;
+    if (u.cumStart >= endUnit) break;
+    if (u.kind === 'atomic') return true;
+    const text = u.node.nodeValue ?? '';
+    const sliceStart = Math.max(0, startUnit - u.cumStart);
+    const sliceEnd = Math.min(text.length, endUnit - u.cumStart);
+    if (sliceEnd > sliceStart && VISIBLE_NON_SPACE_RE.test(text.slice(sliceStart, sliceEnd))) {
+      return true;
+    }
   }
   return false;
+}
+
+function resolveTableHeaderRowCount(rows: HTMLElement[], safeAfter: boolean[]): number {
+  let headerCount = 0;
+  while (headerCount < rows.length && hasClass(rows[headerCount], DOCX_TBL_HEADER_CLASS)) {
+    headerCount += 1;
+  }
+  if (headerCount >= rows.length) {
+    return 0;
+  }
+  if (headerCount > 0 && !safeAfter[headerCount - 1]) {
+    while (headerCount < rows.length && !safeAfter[headerCount - 1]) {
+      headerCount += 1;
+    }
+    if (headerCount >= rows.length) return 0;
+  }
+  return headerCount;
+}
+
+function ensureTableColgroupForSplit(table: HTMLElement, rows: HTMLElement[]): HTMLElement | null {
+  if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
+    return null;
+  }
+  // 选取首条所有可见单元格 colSpan === 1 的参考行快照渲染列宽，避免跨列合并误差
+  for (const row of rows) {
+    const cells = getRowCellElements(row).filter((c) => !isElementHidden(c));
+    if (cells.length === 0) continue;
+    const widths: number[] = [];
+    let valid = true;
+    for (const cell of cells) {
+      const colSpan = (cell as HTMLTableCellElement).colSpan;
+      if (typeof colSpan === 'number' && colSpan > 1) {
+        valid = false;
+        break;
+      }
+      const rawColSpan = cell.getAttribute?.('colspan');
+      if (rawColSpan && Number.parseInt(rawColSpan, 10) > 1) {
+        valid = false;
+        break;
+      }
+      const w = cell.getBoundingClientRect?.().width ?? 0;
+      if (!Number.isFinite(w) || w <= 0) {
+        valid = false;
+        break;
+      }
+      widths.push(w);
+    }
+    if (!valid || widths.length === 0) continue;
+
+    const colgroup = document.createElement('colgroup');
+    for (const w of widths) {
+      const col = document.createElement('col');
+      col.style.width = `${w.toFixed(2)}px`;
+      colgroup.appendChild(col);
+    }
+    table.insertBefore(colgroup, table.firstChild ?? null);
+    return colgroup;
+  }
+  return null;
 }
 
 interface DirectTableStructure {
@@ -1182,12 +1495,13 @@ function splitTableRow(
   const allCells = getRowCellElements(row);
   if (allCells.length === 0) return null;
 
-  const maxPageHeight = maxArticleHeightPx && maxArticleHeightPx > 0 ? maxArticleHeightPx : rowAvailablePx;
+  // 1. 前置只读校验：全部完成后才允许修改任何列的 DOM，杜绝中途返回 null 留下半破坏 DOM
+  const visibleCells: Array<{
+    cell: HTMLElement;
+    availableInsideCell: number;
+    estimatedHeight: number;
+  }> = [];
   const visibleSet = new Set<HTMLElement>();
-  const partitions = new Map<HTMLElement, CellBlockPartition>();
-
-  let anyHead = false;
-  let anyTail = false;
 
   for (const cell of allCells) {
     if (isElementHidden(cell)) continue;
@@ -1200,7 +1514,33 @@ function splitTableRow(
     const bottomChrome =
       readNumericStylePx(cell, cs, 'borderBottomWidth') + readNumericStylePx(cell, cs, 'paddingBottom');
     const availableInsideCell = rowAvailablePx - topChrome - bottomChrome;
+    const rawOffsetH = cell.offsetHeight ?? 0;
+    const estimatedHeight =
+      rawOffsetH > 0
+        ? rawOffsetH
+        : (Array.from(cell.children) as HTMLElement[]).reduce(
+            (sum, blk) => sum + measurer.measureBlock(blk, section).height,
+            0,
+          );
+    visibleCells.push({ cell, availableInsideCell, estimatedHeight });
+  }
 
+  if (visibleCells.length === 0) return null;
+
+  const maxPageHeight = maxArticleHeightPx && maxArticleHeightPx > 0 ? maxArticleHeightPx : rowAvailablePx;
+  const partitions = new Map<HTMLElement, CellBlockPartition>();
+
+  // 多列且非空页拆分时，优先处理超高主导列：若主导列放不下任何块，直接整行下移不撕裂左侧短标签列
+  const processingOrder =
+    visibleCells.length > 1
+      ? [...visibleCells].sort((a, b) => b.estimatedHeight - a.estimatedHeight)
+      : visibleCells;
+
+  let anyHead = false;
+  let anyTail = false;
+
+  for (let i = 0; i < processingOrder.length; i += 1) {
+    const { cell, availableInsideCell, estimatedHeight } = processingOrder[i];
     const part = partitionCellBlocks(
       cell,
       availableInsideCell,
@@ -1211,6 +1551,15 @@ function splitTableRow(
       splitNestedTable,
       recursionDepth,
     );
+    if (
+      visibleCells.length > 1 &&
+      !allowEmptyRowSplit &&
+      i === 0 &&
+      estimatedHeight > availableInsideCell + FIT_TOLERANCE_PX &&
+      part.headBlocks.length === 0
+    ) {
+      return null;
+    }
     partitions.set(cell, part);
     if (part.headBlocks.length > 0) anyHead = true;
     if (part.tailBlocks.length > 0) anyTail = true;
@@ -1310,18 +1659,7 @@ function splitTableInternal(
   if (rows.length === 0) return null;
 
   const safeAfter = computeSafeTableSplitBoundaries(rows);
-  let headerCount = 0;
-  while (headerCount < rows.length && hasClass(rows[headerCount], DOCX_TBL_HEADER_CLASS)) {
-    headerCount += 1;
-  }
-  if (headerCount >= rows.length) {
-    headerCount = 0;
-  } else if (headerCount > 0 && !safeAfter[headerCount - 1]) {
-    while (headerCount < rows.length && !safeAfter[headerCount - 1]) {
-      headerCount += 1;
-    }
-    if (headerCount >= rows.length) headerCount = 0;
-  }
+  const headerCount = resolveTableHeaderRowCount(rows, safeAfter);
 
   const tableRect = table.getBoundingClientRect();
   const tableOffsetHeight = table.offsetHeight || tableRect.height;
@@ -1425,13 +1763,14 @@ function splitTableInternal(
   }
 
   const tableHead = table;
+  const activeColgroup = structure.colgroup ?? ensureTableColgroupForSplit(tableHead, rows);
   const tableTail = table.cloneNode(false) as HTMLElement;
   stripDuplicateIds(tableTail);
   clearExplicitBoxHeight(tableHead);
   clearExplicitBoxHeight(tableTail);
 
-  if (structure.colgroup) {
-    tableTail.appendChild(structure.colgroup.cloneNode(true));
+  if (activeColgroup) {
+    tableTail.appendChild(activeColgroup.cloneNode(true));
   }
 
   const clonedHeaderRows: HTMLElement[] = [];
@@ -1558,6 +1897,9 @@ function createDefaultDomMeasurer(): DocxPaginationMeasurer {
       const halfLeadingBottom = Math.max(0, (lineHeightPx - fontSizePx) / 2);
       const effectiveAvailable = availableHeightPx - paddingBottom - borderBottom - halfLeadingBottom;
 
+      if (effectiveAvailable <= 0) {
+        return null;
+      }
       if (!allowEmptyPageSplit && effectiveAvailable < lineHeightPx * 0.9) {
         return null;
       }
@@ -1566,11 +1908,17 @@ function createDefaultDomMeasurer(): DocxPaginationMeasurer {
       const measureBottomAtUnit = (unitIdx: number): number => {
         probeRange.setStart(para, 0);
         setRangeBoundaryAtUnit(probeRange, units, unitIdx, 'end');
+        const rects = probeRange.getClientRects?.();
+        if (rects && rects.length === 0) return 0;
         const rect = probeRange.getBoundingClientRect();
-        return (rect.bottom - paraRect.top) / cssScale;
+        if (rect.width === 0 && rect.height === 0 && rect.top === 0 && rect.bottom === 0) {
+          return 0;
+        }
+        return Math.max(0, (rect.bottom - paraRect.top) / cssScale);
       };
 
-      const bestUnit = findBestSplitUnitIndex(totalUnits, effectiveAvailable, measureBottomAtUnit);
+      let bestUnit = findBestSplitUnitIndex(totalUnits, effectiveAvailable, measureBottomAtUnit);
+      bestUnit = adjustUnitForSurrogatePair(units, bestUnit);
       if (bestUnit <= 0 || bestUnit >= totalUnits) {
         return null;
       }
@@ -1580,15 +1928,18 @@ function createDefaultDomMeasurer(): DocxPaginationMeasurer {
         return null;
       }
 
-      // 检查下半段是否确实包含可见内容且不是退化空片段
+      // 轻量扫描头部与尾部可见内容，避免切出空白首段/续段，同时消除 cloneContents 深克隆开销
+      if (!hasVisibleContentInUnits(units, 0, bestUnit)) {
+        return null;
+      }
+      if (!hasVisibleContentInUnits(units, bestUnit, totalUnits)) {
+        return null;
+      }
+
       const tailRange = document.createRange();
       setRangeBoundaryAtUnit(tailRange, units, bestUnit, 'start');
       tailRange.setEnd(para, para.childNodes.length);
       const tailRect = tailRange.getBoundingClientRect();
-      const tailFragClone = tailRange.cloneContents();
-      if (!hasVisibleInlineContent(tailFragClone)) {
-        return null;
-      }
       const tailHeightPx = tailRect.height / cssScale;
       if (!allowEmptyPageSplit && tailHeightPx > 0 && tailHeightPx < lineHeightPx * 0.4) {
         return null;
@@ -1629,6 +1980,9 @@ interface ArticlePagePlan {
 
 interface SectionPagePlan {
   articles: ArticlePagePlan[];
+  usedContentEnd: number;
+  lastMarginBottom: number;
+  maxHeightPx: number;
 }
 
 function isSplittableLongTextParagraph(el: HTMLElement, metric: BlockBoxMetrics): boolean {
@@ -1644,18 +1998,7 @@ function estimateTableKeepPrefixHeight(table: HTMLElement, totalTableHeight: num
   if (rows.length <= 1) return totalTableHeight;
 
   const safeAfter = computeSafeTableSplitBoundaries(rows);
-  let headerCount = 0;
-  while (headerCount < rows.length && hasClass(rows[headerCount], DOCX_TBL_HEADER_CLASS)) {
-    headerCount += 1;
-  }
-  if (headerCount >= rows.length) {
-    headerCount = 0;
-  } else if (headerCount > 0 && !safeAfter[headerCount - 1]) {
-    while (headerCount < rows.length && !safeAfter[headerCount - 1]) {
-      headerCount += 1;
-    }
-    if (headerCount >= rows.length) headerCount = 0;
-  }
+  const headerCount = resolveTableHeaderRowCount(rows, safeAfter);
 
   let firstSafeIdx = -1;
   for (let r = headerCount; r < rows.length - 1; r += 1) {
@@ -1759,17 +2102,12 @@ function computeKeepNextGroupEnd(
   return endIdx;
 }
 
-function clampTrailingMarginOnPage(
-  page: SectionPagePlan,
-  usedContentEnd: number,
-  lastMarginBottom: number,
-  maxArticleHeightPx: number,
-): void {
-  if (usedContentEnd + lastMarginBottom <= maxArticleHeightPx + FIT_TOLERANCE_PX) return;
+function clampTrailingMarginOnPage(page: SectionPagePlan): void {
+  if (page.usedContentEnd + page.lastMarginBottom <= page.maxHeightPx + FIT_TOLERANCE_PX) return;
   const lastArticle = page.articles[page.articles.length - 1];
   const lastBlock = lastArticle?.blocks[lastArticle.blocks.length - 1];
   if (!lastBlock) return;
-  const clamped = Math.max(0, Math.floor(maxArticleHeightPx - usedContentEnd));
+  const clamped = Math.max(0, Math.floor(page.maxHeightPx - page.usedContentEnd));
   lastBlock.style.marginBottom = `${clamped}px`;
 }
 
@@ -1780,15 +2118,26 @@ function planSingleSectionPages(
   measurer: DocxPaginationMeasurer,
 ): SectionPagePlan[] {
   const pages: SectionPagePlan[] = [];
-  let currentPage: SectionPagePlan = { articles: [] };
+  let currentPage: SectionPagePlan = {
+    articles: [],
+    usedContentEnd: 0,
+    lastMarginBottom: 0,
+    maxHeightPx: maxArticleHeightPx,
+  };
   let usedContentEnd = 0;
   let lastMarginBottom = 0;
   let hasContentOnPage = false;
 
   const startNewPage = () => {
-    clampTrailingMarginOnPage(currentPage, usedContentEnd, lastMarginBottom, maxArticleHeightPx);
+    currentPage.usedContentEnd = usedContentEnd;
+    currentPage.lastMarginBottom = lastMarginBottom;
     pages.push(currentPage);
-    currentPage = { articles: [] };
+    currentPage = {
+      articles: [],
+      usedContentEnd: 0,
+      lastMarginBottom: 0,
+      maxHeightPx: maxArticleHeightPx,
+    };
     usedContentEnd = 0;
     lastMarginBottom = 0;
     hasContentOnPage = false;
@@ -1919,18 +2268,105 @@ function planSingleSectionPages(
   }
 
   if (hasContentOnPage || pages.length === 0) {
-    clampTrailingMarginOnPage(currentPage, usedContentEnd, lastMarginBottom, maxArticleHeightPx);
+    currentPage.usedContentEnd = usedContentEnd;
+    currentPage.lastMarginBottom = lastMarginBottom;
     pages.push(currentPage);
   }
 
   return pages;
 }
 
-function getTargetSectionElements(stageEl: HTMLElement): HTMLElement[] {
-  if (typeof stageEl?.querySelectorAll !== 'function') return [];
-  const wrapped = Array.from(stageEl.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx'));
-  if (wrapped.length > 0) return wrapped;
-  return Array.from(stageEl.querySelectorAll<HTMLElement>('section.docx'));
+function buildSectionPagePlanFromEntries(
+  entries: Array<{ templateArticle: HTMLElement; block: HTMLElement; metric: BlockBoxMetrics }>,
+  maxHeightPx: number,
+): SectionPagePlan {
+  const articles: ArticlePagePlan[] = [];
+  let usedContentEnd = 0;
+  let lastMarginBottom = 0;
+
+  for (let i = 0; i < entries.length; i += 1) {
+    const { templateArticle, block, metric } = entries[i];
+    const lastArt = articles[articles.length - 1];
+    if (lastArt && lastArt.templateArticle === templateArticle) {
+      lastArt.blocks.push(block);
+    } else {
+      articles.push({ templateArticle, blocks: [block] });
+    }
+    const gap = i === 0 ? metric.marginTop : collapseMargins(lastMarginBottom, metric.marginTop);
+    usedContentEnd += gap + metric.height;
+    lastMarginBottom = metric.marginBottom;
+  }
+
+  return { articles, usedContentEnd, lastMarginBottom, maxHeightPx };
+}
+
+/**
+ * 若分节包含脚注列表（<ol>），在末页高度预算中扣减脚注高度；
+ * 若末页正文 + 脚注超出可用高度，将末页溢出的块顺延至新末页，防止脚注被挤出页底。
+ */
+function applyNotesBudgetToPlannedPages(
+  plannedPages: SectionPagePlan[],
+  notesHeightPx: number,
+  maxArticleHeightPx: number,
+  origSection: HTMLElement,
+  measurer: DocxPaginationMeasurer,
+): void {
+  if (notesHeightPx <= 0 || plannedPages.length === 0) return;
+
+  const lastPage = plannedPages[plannedPages.length - 1];
+  const lastPageBudget = Math.max(0, maxArticleHeightPx - notesHeightPx);
+  if (lastPage.usedContentEnd + notesHeightPx <= maxArticleHeightPx + FIT_TOLERANCE_PX) {
+    lastPage.maxHeightPx = lastPageBudget;
+    return;
+  }
+
+  // 收集末页全部单栏块；若含多栏整体 article 则保持原状仅收紧预算
+  const entries: Array<{ templateArticle: HTMLElement; block: HTMLElement; metric: BlockBoxMetrics }> = [];
+  for (const art of lastPage.articles) {
+    if (measurer.getArticleColumnCount(art.templateArticle) > 1) {
+      lastPage.maxHeightPx = lastPageBudget;
+      return;
+    }
+    for (const blk of art.blocks) {
+      entries.push({
+        templateArticle: art.templateArticle,
+        block: blk,
+        metric: measurer.measureBlock(blk, origSection),
+      });
+    }
+  }
+
+  if (entries.length <= 1 || lastPageBudget < MIN_SPLIT_HEIGHT_PX) {
+    lastPage.maxHeightPx = lastPageBudget;
+    return;
+  }
+
+  let used = 0;
+  let lastMb = 0;
+  let splitIdx = 0;
+  for (let i = 0; i < entries.length; i += 1) {
+    const m = entries[i].metric;
+    const gap = i === 0 ? m.marginTop : collapseMargins(lastMb, m.marginTop);
+    if (used + gap + m.height <= lastPageBudget + FIT_TOLERANCE_PX) {
+      used += gap + m.height;
+      lastMb = m.marginBottom;
+      splitIdx = i + 1;
+    } else {
+      break;
+    }
+  }
+
+  if (splitIdx === 0) {
+    splitIdx = 1;
+  }
+  if (splitIdx >= entries.length) {
+    lastPage.maxHeightPx = lastPageBudget;
+    return;
+  }
+
+  const stayPage = buildSectionPagePlanFromEntries(entries.slice(0, splitIdx), maxArticleHeightPx);
+  const overflowPage = buildSectionPagePlanFromEntries(entries.slice(splitIdx), lastPageBudget);
+  plannedPages.splice(plannedPages.length - 1, 1, stayPage, overflowPage);
 }
 
 function selectHeaderFooterPair(
@@ -1958,6 +2394,26 @@ function selectHeaderFooterPair(
   };
 }
 
+function replaceSectionHeaderFooterInPlace(
+  section: HTMLElement,
+  pair: { header: HTMLElement | null; footer: HTMLElement | null },
+): void {
+  for (const oldHeader of getDirectChildrenByTag(section, 'HEADER')) {
+    oldHeader.remove();
+  }
+  for (const oldFooter of getDirectChildrenByTag(section, 'FOOTER')) {
+    oldFooter.remove();
+  }
+  if (pair.header) {
+    stripDuplicateIds(pair.header);
+    section.insertBefore(pair.header, section.firstChild ?? null);
+  }
+  if (pair.footer) {
+    stripDuplicateIds(pair.footer);
+    section.appendChild(pair.footer);
+  }
+}
+
 /**
  * 检测 stageEl 中实际渲染高度超出单页纸张高度的 <section.docx>，
  * 对无预渲染分页符或严重溢出的分节执行块级/段落级/表格级几何自动分页。
@@ -1967,7 +2423,7 @@ export async function paginateOverflowDocxSections(
   meta: DocxPaginationMeta,
   options?: PaginateDocxOptions,
 ): Promise<void> {
-  const sections = getTargetSectionElements(stageEl);
+  const sections = getPageSections(stageEl);
   if (sections.length === 0) return;
 
   const measurer = options?.measurer ?? createDefaultDomMeasurer();
@@ -1978,6 +2434,7 @@ export async function paginateOverflowDocxSections(
     sectIdx: number,
     sectProps: any,
   ): Promise<DocxHeaderFooterTemplates | null> => {
+    if (options?.isCancelled?.()) return null;
     if (templateCache.has(sectIdx)) {
       return templateCache.get(sectIdx) ?? null;
     }
@@ -1987,6 +2444,7 @@ export async function paginateOverflowDocxSections(
     }
     try {
       const tpl = await options.renderHeaderFooterTemplates(sectProps);
+      if (options?.isCancelled?.()) return null;
       templateCache.set(sectIdx, tpl);
       return tpl;
     } catch {
@@ -1997,16 +2455,44 @@ export async function paginateOverflowDocxSections(
 
   let currentSectIdx = 0;
   let globalPageIndex = 0;
+  const seenSectionFirstPage = new Set<number>();
 
   for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
-    const origSection = sections[sIdx];
-    const endedIdx = findMaxEndedSectionIndex(origSection);
-    const sectIdx = endedIdx !== null ? Math.min(endedIdx, maxSectIdx) : currentSectIdx;
-    const sectProps = meta.sectionMetas[sectIdx]?.sectProps;
+    if (options?.isCancelled?.()) return;
 
-    if (endedIdx !== null) {
-      currentSectIdx = Math.min(sectIdx + 1, maxSectIdx);
-    }
+    const origSection = sections[sIdx];
+    const step = resolveSectionIndexStep(origSection, sIdx, currentSectIdx, maxSectIdx);
+    const sectIdx = step.sectIdx;
+    currentSectIdx = step.nextSectIdx;
+    const sectProps = meta.sectionMetas[sectIdx]?.sectProps;
+    const isFirstPageOfSection = !seenSectionFirstPage.has(sectIdx);
+    seenSectionFirstPage.add(sectIdx);
+
+    const hasParityShift =
+      meta.evenAndOddHeaders &&
+      globalPageIndex % 2 !== sIdx % 2 &&
+      !(sectProps?.titlePage && isFirstPageOfSection);
+
+    const origHeaders = getDirectChildrenByTag(origSection, 'HEADER');
+    const origFooters = getDirectChildrenByTag(origSection, 'FOOTER');
+    const origHeader = origHeaders[0] ?? null;
+    const origFooter = origFooters[origFooters.length - 1] ?? null;
+
+    const refreshParityIfNeeded = async (): Promise<void> => {
+      if (!hasParityShift) return;
+      const templates = await getTemplatesForSection(sectIdx, sectProps);
+      if (options?.isCancelled?.()) return;
+      if (templates) {
+        const pair = selectHeaderFooterPair(
+          templates,
+          meta.evenAndOddHeaders,
+          globalPageIndex,
+          origHeader,
+          origFooter,
+        );
+        replaceSectionHeaderFooterInPlace(origSection, pair);
+      }
+    };
 
     const pageMinHeightPx = measurer.getSectionMinHeightPx(origSection);
     const sectionHeightPx = measurer.getSectionHeightPx(origSection);
@@ -2016,36 +2502,57 @@ export async function paginateOverflowDocxSections(
       : pageMinHeightPx + SECTION_OVERFLOW_TOLERANCE_PX;
 
     if (pageMinHeightPx <= 0 || sectionHeightPx <= overflowThreshold) {
+      await refreshParityIfNeeded();
+      if (options?.isCancelled?.()) return;
       globalPageIndex += 1;
       continue;
     }
 
     const articles = getDirectChildrenByTag(origSection, 'ARTICLE');
     if (articles.length === 0) {
+      await refreshParityIfNeeded();
+      if (options?.isCancelled?.()) return;
       globalPageIndex += 1;
       continue;
     }
 
     // 仅存在单一多栏 <article> 时跳过内部拆页，避免破坏多栏流
     if (articles.length === 1 && measurer.getArticleColumnCount(articles[0]) > 1) {
+      await refreshParityIfNeeded();
+      if (options?.isCancelled?.()) return;
       globalPageIndex += 1;
       continue;
     }
 
     const maxArticleHeightPx = measurer.getMaxArticleHeightPx(origSection, pageMinHeightPx);
     if (maxArticleHeightPx <= 0) {
+      await refreshParityIfNeeded();
+      if (options?.isCancelled?.()) return;
       globalPageIndex += 1;
       continue;
     }
 
-    const origHeaders = getDirectChildrenByTag(origSection, 'HEADER');
-    const origFooters = getDirectChildrenByTag(origSection, 'FOOTER');
     const origNotes = getDirectChildrenByTag(origSection, 'OL');
-    const origHeader = origHeaders[0] ?? null;
-    const origFooter = origFooters[origFooters.length - 1] ?? null;
+    let notesHeightPx = 0;
+    for (const noteList of origNotes) {
+      const nm = measurer.measureBlock(noteList, origSection);
+      notesHeightPx += Math.max(0, nm.height + nm.marginTop + nm.marginBottom);
+    }
 
     const plannedPages = planSingleSectionPages(origSection, articles, maxArticleHeightPx, measurer);
+    if (notesHeightPx > 0) {
+      applyNotesBudgetToPlannedPages(
+        plannedPages,
+        notesHeightPx,
+        maxArticleHeightPx,
+        origSection,
+        measurer,
+      );
+    }
+
     if (plannedPages.length <= 1) {
+      await refreshParityIfNeeded();
+      if (options?.isCancelled?.()) return;
       globalPageIndex += 1;
       continue;
     }
@@ -2054,6 +2561,12 @@ export async function paginateOverflowDocxSections(
     const templates = needsSpecialTemplates
       ? await getTemplatesForSection(sectIdx, sectProps)
       : null;
+    if (options?.isCancelled?.()) return;
+
+    // 仅在确认拆页后才收紧各页尾块 marginBottom，放弃拆页时绝不篡改原 DOM
+    for (const pagePlan of plannedPages) {
+      clampTrailingMarginOnPage(pagePlan);
+    }
 
     const newSectionElements: HTMLElement[] = [];
 
@@ -2065,7 +2578,7 @@ export async function paginateOverflowDocxSections(
       let pageHeader: HTMLElement | null;
       let pageFooter: HTMLElement | null;
 
-      if (localIdx === 0) {
+      if (localIdx === 0 && !hasParityShift) {
         pageHeader = origHeader ? (origHeader.cloneNode(true) as HTMLElement) : null;
         pageFooter = origFooter ? (origFooter.cloneNode(true) as HTMLElement) : null;
       } else {

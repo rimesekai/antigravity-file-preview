@@ -44,6 +44,31 @@ const DEFAULT_APPEARANCE_PREFS: AppearancePrefs = {
 
 type AppearanceListener = (prefs: AppearancePrefs, theme: ThemeMode, pref: ThemePreference) => void;
 const appearanceListeners = new Set<AppearanceListener>();
+const activeRootObservers = new Set<MutationObserver>();
+
+let lastNotifiedAppearanceKey: string | null = null;
+
+function buildAppearanceSnapshotKey(
+  resolvedTheme: ThemeMode,
+  pref: ThemePreference,
+  prefs: AppearancePrefs,
+): string {
+  return `${resolvedTheme}|${pref}|${prefs.seedId}|${prefs.colorStyle}|${prefs.pureBlack}|${prefs.liquidGlass}`;
+}
+
+function flushActiveRootObservers(): void {
+  for (const observer of activeRootObservers) {
+    observer.takeRecords();
+  }
+}
+
+function setStylePropertyIfChanged(root: HTMLElement, name: string, value: string): boolean {
+  if (root.style.getPropertyValue(name).trim() === value) {
+    return false;
+  }
+  root.style.setProperty(name, value);
+  return true;
+}
 
 interface SidecarWorkspaceWindowLike {
   sidecar?: {
@@ -211,6 +236,11 @@ function resolveFallbackTheme(root: HTMLElement): ThemeMode {
 }
 
 function probeCssVarColor(root: HTMLElement, cssVarName: string, rawValue: string): RgbColor | null {
+  const direct = parseCssColorToRgb(rawValue);
+  if (direct) {
+    return direct;
+  }
+
   const probe = document.createElement('span');
   probe.style.cssText = `position:absolute;visibility:hidden;pointer-events:none;color:var(${cssVarName}, transparent)`;
   root.appendChild(probe);
@@ -222,7 +252,7 @@ function probeCssVarColor(root: HTMLElement, cssVarName: string, rawValue: strin
     probe.remove();
   }
 
-  return parseCssColorToRgb(computedColor) ?? parseCssColorToRgb(rawValue);
+  return parseCssColorToRgb(computedColor);
 }
 
 /**
@@ -279,6 +309,11 @@ export function getAppearancePrefs(): AppearancePrefs {
 function notifyAppearanceListeners(resolvedTheme: ThemeMode): void {
   const prefs = getAppearancePrefs();
   const pref = getThemePreference();
+  const snapshotKey = buildAppearanceSnapshotKey(resolvedTheme, pref, prefs);
+  if (lastNotifiedAppearanceKey === snapshotKey) {
+    return;
+  }
+  lastNotifiedAppearanceKey = snapshotKey;
   for (const listener of appearanceListeners) {
     try {
       listener(prefs, resolvedTheme, pref);
@@ -295,10 +330,20 @@ export function applyAppearancePrefs(resolvedTheme: ThemeMode): AppearancePrefs 
   const root = document.documentElement;
   const prefs = getAppearancePrefs();
 
-  root.dataset.seedId = prefs.seedId;
-  root.dataset.colorStyle = prefs.colorStyle;
-  root.dataset.pureBlack = String(prefs.pureBlack);
-  root.dataset.liquidGlass = String(prefs.liquidGlass);
+  if (root.dataset.seedId !== prefs.seedId) {
+    root.dataset.seedId = prefs.seedId;
+  }
+  if (root.dataset.colorStyle !== prefs.colorStyle) {
+    root.dataset.colorStyle = prefs.colorStyle;
+  }
+  const pureBlackStr = String(prefs.pureBlack);
+  if (root.dataset.pureBlack !== pureBlackStr) {
+    root.dataset.pureBlack = pureBlackStr;
+  }
+  const liquidGlassStr = String(prefs.liquidGlass);
+  if (root.dataset.liquidGlass !== liquidGlassStr) {
+    root.dataset.liquidGlass = liquidGlassStr;
+  }
 
   const seed =
     prefs.seedId === 'auto-pair'
@@ -307,10 +352,17 @@ export function applyAppearancePrefs(resolvedTheme: ThemeMode): AppearancePrefs 
         : SEED_PRESETS[0]
       : SEED_PRESETS.find((item) => item.id === prefs.seedId) ?? SEED_PRESETS[0];
 
-  root.style.setProperty('--fc-seed-h', String(seed.h));
-  root.style.setProperty('--fc-seed-s', `${seed.s}%`);
-  root.style.setProperty('--fc-seed-l-light', `${seed.lLight}%`);
-  root.style.setProperty('--fc-seed-l-dark', `${seed.lDark}%`);
+  let styleMutated = false;
+  styleMutated = setStylePropertyIfChanged(root, '--fc-seed-h', String(seed.h)) || styleMutated;
+  styleMutated = setStylePropertyIfChanged(root, '--fc-seed-s', `${seed.s}%`) || styleMutated;
+  styleMutated =
+    setStylePropertyIfChanged(root, '--fc-seed-l-light', `${seed.lLight}%`) || styleMutated;
+  styleMutated =
+    setStylePropertyIfChanged(root, '--fc-seed-l-dark', `${seed.lDark}%`) || styleMutated;
+
+  if (styleMutated) {
+    flushActiveRootObservers();
+  }
 
   return prefs;
 }
@@ -446,6 +498,11 @@ export function syncThemeAttribute(): ThemeMode {
  */
 export function startThemeSync(onThemeChange?: (theme: ThemeMode) => void): () => void {
   let lastTheme = syncThemeAttribute();
+  lastNotifiedAppearanceKey = buildAppearanceSnapshotKey(
+    lastTheme,
+    getThemePreference(),
+    getAppearancePrefs(),
+  );
   onThemeChange?.(lastTheme);
 
   const handleUpdate = () => {
@@ -460,6 +517,7 @@ export function startThemeSync(onThemeChange?: (theme: ThemeMode) => void): () =
   const observer = new MutationObserver(() => {
     handleUpdate();
   });
+  activeRootObservers.add(observer);
 
   observer.observe(document.documentElement, {
     attributes: true,
@@ -497,6 +555,7 @@ export function startThemeSync(onThemeChange?: (theme: ThemeMode) => void): () =
   window.addEventListener('storage', handleStorage);
 
   return () => {
+    activeRootObservers.delete(observer);
     observer.disconnect();
     window.removeEventListener('message', handleWindowMessage);
     window.removeEventListener('storage', handleStorage);

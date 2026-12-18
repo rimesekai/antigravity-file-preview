@@ -14,6 +14,13 @@ function getUnmountedInteractiveWarning(): string {
   );
 }
 
+function getIframeLoadErrorWarning(): string {
+  return tr(
+    'HTML 页面加载失败，请刷新重试或切换到源码视图查看内容',
+    'Failed to load HTML preview. Try refreshing or switching to Source view.',
+  );
+}
+
 function buildBustUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
@@ -35,6 +42,7 @@ export function createHtmlRenderer(): PreviewRenderer {
   let currentMeta: { name: string; path: string; ext: string } | null = null;
   let htmlMode: HtmlPreviewMode = 'sandbox';
   let hasUnmountedInteractiveWarning = false;
+  let hasIframeLoadError = false;
   let destroyed = false;
   let copyTimer: number | null = null;
   let stopLocaleSync: (() => void) | null = null;
@@ -42,7 +50,32 @@ export function createHtmlRenderer(): PreviewRenderer {
   const stateListeners = new Set<(info: PreviewStateInfo) => void>();
 
   function getActiveWarning(): string | undefined {
+    if (hasIframeLoadError) {
+      return getIframeLoadErrorWarning();
+    }
     return hasUnmountedInteractiveWarning ? getUnmountedInteractiveWarning() : undefined;
+  }
+
+  function clearCopyTimer(): void {
+    if (copyTimer !== null) {
+      window.clearTimeout(copyTimer);
+      copyTimer = null;
+    }
+  }
+
+  function clearStage(): void {
+    clearCopyTimer();
+    if (!stageEl) return;
+    const iframes = stageEl.querySelectorAll('iframe');
+    iframes.forEach((iframe) => {
+      try {
+        iframe.src = 'about:blank';
+        iframe.removeAttribute('srcdoc');
+      } catch {
+        // ignore iframe unload errors
+      }
+    });
+    stageEl.innerHTML = '';
   }
 
   function emitState(): void {
@@ -74,7 +107,9 @@ export function createHtmlRenderer(): PreviewRenderer {
 
   function renderIframeView(interactive: boolean): void {
     if (!stageEl) return;
-    stageEl.innerHTML = '';
+    clearStage();
+    hasIframeLoadError = false;
+    updateWarningBanner();
 
     const frameWrap = document.createElement('div');
     frameWrap.className = 'fp-html-frame-wrap';
@@ -85,6 +120,12 @@ export function createHtmlRenderer(): PreviewRenderer {
       ? tr(`HTML 预览: ${currentMeta.name}`, `HTML Preview: ${currentMeta.name}`)
       : tr('HTML 预览', 'HTML Preview');
     iframe.setAttribute('referrerpolicy', 'no-referrer');
+    iframe.addEventListener('error', () => {
+      if (destroyed || !iframe.isConnected) return;
+      hasIframeLoadError = true;
+      updateWarningBanner();
+      emitState();
+    });
 
     if (currentMountInfo?.url) {
       const sandboxValue = interactive
@@ -103,7 +144,9 @@ export function createHtmlRenderer(): PreviewRenderer {
 
   function renderSourceView(): void {
     if (!stageEl) return;
-    stageEl.innerHTML = '';
+    clearStage();
+    hasIframeLoadError = false;
+    updateWarningBanner();
 
     const sourceWrap = document.createElement('div');
     sourceWrap.className = 'fp-html-source';
@@ -183,6 +226,9 @@ export function createHtmlRenderer(): PreviewRenderer {
 
   return {
     mount(container: HTMLElement): void {
+      stopLocaleSync?.();
+      stopLocaleSync = null;
+      clearStage();
       if (destroyed) {
         destroyed = false;
       }
@@ -203,7 +249,6 @@ export function createHtmlRenderer(): PreviewRenderer {
       rootEl.appendChild(stageEl);
       container.appendChild(rootEl);
 
-      stopLocaleSync?.();
       stopLocaleSync = onLocaleChange(() => {
         updateWarningBanner();
         if (currentMeta) {
@@ -225,9 +270,11 @@ export function createHtmlRenderer(): PreviewRenderer {
       sourceText: string,
       meta: { name: string; path: string; ext: string }
     ): Promise<void> {
+      if (destroyed) return;
       currentMountInfo = mountInfo;
       currentSourceText = sourceText ?? '';
       currentMeta = meta;
+      hasIframeLoadError = false;
 
       if (!currentMountInfo?.url && htmlMode === 'interactive') {
         htmlMode = 'sandbox';
@@ -272,18 +319,7 @@ export function createHtmlRenderer(): PreviewRenderer {
       stopLocaleSync?.();
       stopLocaleSync = null;
 
-      if (copyTimer !== null) {
-        window.clearTimeout(copyTimer);
-        copyTimer = null;
-      }
-
-      if (stageEl) {
-        const iframe = stageEl.querySelector('iframe');
-        if (iframe) {
-          iframe.src = 'about:blank';
-        }
-        stageEl.innerHTML = '';
-      }
+      clearStage();
 
       if (rootEl) {
         rootEl.remove();
@@ -296,6 +332,7 @@ export function createHtmlRenderer(): PreviewRenderer {
       currentSourceText = '';
       currentMeta = null;
       hasUnmountedInteractiveWarning = false;
+      hasIframeLoadError = false;
       stateListeners.clear();
     },
   };

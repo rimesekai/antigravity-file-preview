@@ -1,17 +1,23 @@
 import { readdirSync, realpathSync, statSync } from 'node:fs';
 import { dirname, extname, join, relative, sep } from 'node:path';
-import { isForbiddenSystemPath, parseWorkspaceRoot } from './pathSecurity.mjs';
+import { SUPPORTED_FORMATS, normalizePathKey } from './formats.mjs';
+import {
+  isDisallowedRootPath,
+  isForbiddenSystemPath,
+  parseWorkspaceRoot,
+  stripExtendedLocalPrefix,
+} from './pathSecurity.mjs';
 
+/**
+ * 跳过扫描的非隐藏目录名（小写比对）。
+ * 注：所有以 `.` 开头的隐藏目录（如 `.git`、`.svn`、`.venv`、`.next`、`.system_generated`）
+ * 均已在目录遍历时通过 `!entry.name.startsWith('.')` 统一过滤，此处无需重复列举。
+ */
 const SKIP_DIRS = new Set([
   'node_modules',
-  '.git',
-  '.svn',
-  '.venv',
   'venv',
   'dist',
   'build',
-  '.next',
-  '.system_generated',
   '__pycache__',
   'coverage',
   '_work',
@@ -23,37 +29,32 @@ const SKIP_DIRS = new Set([
   '_output',
 ]);
 
-const SUPPORTED_EXTS = new Map([
-  ['.pptx', 'ppt'],
-  ['.docx', 'word'],
-  ['.xlsx', 'excel'],
-  ['.xls', 'excel'],
-  ['.csv', 'excel'],
-  ['.tsv', 'excel'],
-  ['.pdf', 'pdf'],
-  ['.mp4', 'mp4'],
-  ['.webm', 'mp4'],
-  ['.mp3', 'audio'],
-  ['.wav', 'audio'],
-  ['.m4a', 'audio'],
-  ['.ogg', 'audio'],
-  ['.flac', 'audio'],
-  ['.jpg', 'image'],
-  ['.jpeg', 'image'],
-  ['.png', 'image'],
-  ['.webp', 'image'],
-  ['.gif', 'image'],
-  ['.svg', 'image'],
-  ['.bmp', 'image'],
-  ['.ico', 'image'],
-  ['.avif', 'image'],
-  ['.html', 'html'],
-  ['.htm', 'html'],
-]);
-
 const DEFAULT_MAX_DEPTH = 5;
+const MIN_MAX_DEPTH = 1;
+const MAX_MAX_DEPTH = 8;
+
 const DEFAULT_LIMIT = 200;
+const MIN_LIMIT = 1;
+const MAX_LIMIT = 500;
+
 const HARD_COLLECT_CAP = 2000;
+const MAX_DIRS_VISITED = 2500;
+const MAX_SCAN_MS = 2000;
+
+/**
+ * 将数值参数规范化为闭区间 [min, max] 内的整数，非法值回退至 fallback。
+ * @param {unknown} value
+ * @param {number} fallback
+ * @param {number} min
+ * @param {number} max
+ * @returns {number}
+ */
+function clampInt(value, fallback, min, max) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(min, Math.floor(value)));
+}
 
 /**
  * 判断文件名是否为 Office 临时锁文件或系统隐藏元数据文件（如 ~$*.docx、.~lock.*、._*）。
@@ -65,7 +66,8 @@ function isIgnoredTempFile(name) {
 }
 
 /**
- * 按文档类型分配保底配额并填充剩余名额（内部假定 items 已按 mtimeMs 降序排列）。
+ * 按文档类型基于各类型队头最新项排序进行 round-robin 轮转抽取（内部假定 items 已按 mtimeMs 降序排列）。
+ * 无论 limit 是否小于类型总数，均可避免单一类型（如大量图片）霸榜挤占其他文档类型。
  * @template {{ kind: string, mtimeMs: number }} T
  * @param {T[]} sortedItems
  * @param {number} limit
@@ -85,27 +87,16 @@ function selectByKindQuota(sortedItems, limit) {
     list.push(item);
   }
 
-  const baseQuota = Math.floor(limit / byKind.size);
-  if (baseQuota <= 0) {
-    return sortedItems.slice(0, limit);
-  }
-
-  const pickedSet = new Set();
+  const buckets = Array.from(byKind.values()).map((items) => ({ items, index: 0 }));
   const selected = [];
-  for (const list of byKind.values()) {
-    const takeCount = Math.min(list.length, baseQuota);
-    for (let i = 0; i < takeCount; i += 1) {
-      pickedSet.add(list[i]);
-      selected.push(list[i]);
-    }
-  }
 
-  if (selected.length < limit) {
-    for (const item of sortedItems) {
+  while (selected.length < limit) {
+    const active = buckets.filter((b) => b.index < b.items.length);
+    if (active.length === 0) break;
+    active.sort((a, b) => b.items[b.index].mtimeMs - a.items[a.index].mtimeMs);
+    for (const bucket of active) {
       if (selected.length >= limit) break;
-      if (!pickedSet.has(item)) {
-        selected.push(item);
-      }
+      selected.push(bucket.items[bucket.index++]);
     }
   }
 
@@ -126,8 +117,7 @@ function selectBalancedResults(sortedResults, limit) {
 
   const byRoot = new Map();
   for (const item of sortedResults) {
-    const rootKey =
-      process.platform === 'win32' ? item.workspaceRoot.toLowerCase() : item.workspaceRoot;
+    const rootKey = normalizePathKey(item.workspaceRoot);
     let list = byRoot.get(rootKey);
     if (!list) {
       list = [];
@@ -142,7 +132,14 @@ function selectBalancedResults(sortedResults, limit) {
   } else {
     const rootQuota = Math.floor(limit / byRoot.size);
     if (rootQuota <= 0) {
-      selected = selectByKindQuota(sortedResults, limit);
+      // 根目录数量超过 limit 时，按各根目录队头最新项轮转各取 1 项，防止单目录霸榜
+      const rootBuckets = Array.from(byRoot.values()).map((items) => ({ items, index: 0 }));
+      rootBuckets.sort((a, b) => b.items[0].mtimeMs - a.items[0].mtimeMs);
+      selected = [];
+      for (const bucket of rootBuckets) {
+        if (selected.length >= limit) break;
+        selected.push(bucket.items[bucket.index++]);
+      }
     } else {
       const pickedSet = new Set();
       selected = [];
@@ -169,8 +166,8 @@ function selectBalancedResults(sortedResults, limit) {
  * @param {string[] | string} [workspaceUris]
  * @param {object} [options]
  * @param {string} [options.currentFile] 当前打开的文件路径或 URI，在无可用根目录时回退扫描其所在目录
- * @param {number} [options.maxDepth] 最大递归深度（默认 5）
- * @param {number} [options.limit] 返回条数上限（默认 200）
+ * @param {number} [options.maxDepth] 最大递归深度（默认 5，钳制范围 [1, 8]）
+ * @param {number} [options.limit] 返回条数上限（默认 200，钳制范围 [1, 500]）
  * @returns {Array<{
  *   path: string,
  *   name: string,
@@ -183,8 +180,8 @@ function selectBalancedResults(sortedResults, limit) {
  * }>}
  */
 export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
-  const maxDepth = typeof options.maxDepth === 'number' ? options.maxDepth : DEFAULT_MAX_DEPTH;
-  const limit = typeof options.limit === 'number' ? options.limit : DEFAULT_LIMIT;
+  const maxDepth = clampInt(options.maxDepth, DEFAULT_MAX_DEPTH, MIN_MAX_DEPTH, MAX_MAX_DEPTH);
+  const limit = clampInt(options.limit, DEFAULT_LIMIT, MIN_LIMIT, MAX_LIMIT);
 
   const rawList = Array.isArray(workspaceUris)
     ? workspaceUris
@@ -199,19 +196,20 @@ export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
     if (!candidate || typeof candidate !== 'string') return false;
     const parsed = parseWorkspaceRoot(candidate);
     if (!parsed) return false;
+    if (isForbiddenSystemPath(parsed) || isDisallowedRootPath(parsed)) return false;
 
     let realRoot;
     try {
-      realRoot = realpathSync(parsed);
+      realRoot = stripExtendedLocalPrefix(realpathSync(parsed));
       const stat = statSync(realRoot);
       if (!stat.isDirectory()) return false;
     } catch {
       return false;
     }
 
-    if (isForbiddenSystemPath(realRoot)) return false;
+    if (isForbiddenSystemPath(realRoot) || isDisallowedRootPath(realRoot)) return false;
 
-    const key = process.platform === 'win32' ? realRoot.toLowerCase() : realRoot;
+    const key = normalizePathKey(realRoot);
     if (seenRootKeys.has(key)) return true;
     seenRootKeys.add(key);
     uniqueRoots.push(realRoot);
@@ -248,10 +246,14 @@ export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
   const seenFiles = new Set();
   const visitedDirs = new Set();
   const rootStates = [];
+  const scanStartMs = Date.now();
+
+  const isTimeExpired = () => Date.now() - scanStartMs >= MAX_SCAN_MS;
 
   function enqueueDirectory(state, currentDir, depth) {
+    if (visitedDirs.size >= MAX_DIRS_VISITED) return;
     if (isForbiddenSystemPath(currentDir)) return;
-    const dirKey = process.platform === 'win32' ? currentDir.toLowerCase() : currentDir;
+    const dirKey = normalizePathKey(currentDir);
     if (visitedDirs.has(dirKey)) return;
     visitedDirs.add(dirKey);
     state.queue.push({ currentDir, depth });
@@ -275,22 +277,23 @@ export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
       while (
         state.head < state.queue.length &&
         state.collected < perRootBudget &&
-        results.length < HARD_COLLECT_CAP
+        results.length < HARD_COLLECT_CAP &&
+        !isTimeExpired()
       ) {
         const { currentDir, depth } = state.queue[state.head++];
-        scanDirectory(state, currentDir, depth);
+        scanDirectory(state, currentDir, depth, perRootBudget);
       }
     }
   }
 
   // 第二阶段：若仍有剩余总采集额度，按根目录轮转广度扫描剩余目录
-  while (results.length < HARD_COLLECT_CAP) {
+  while (results.length < HARD_COLLECT_CAP && !isTimeExpired()) {
     let progressed = false;
     for (const state of rootStates) {
-      if (results.length >= HARD_COLLECT_CAP) break;
+      if (results.length >= HARD_COLLECT_CAP || isTimeExpired()) break;
       if (state.head < state.queue.length) {
         const { currentDir, depth } = state.queue[state.head++];
-        scanDirectory(state, currentDir, depth);
+        scanDirectory(state, currentDir, depth, HARD_COLLECT_CAP);
         progressed = true;
       }
     }
@@ -305,8 +308,11 @@ export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
    * @param {{ rootDir: string, queue: Array<{ currentDir: string, depth: number }>, head: number, collected: number }} state
    * @param {string} currentDir
    * @param {number} depth
+   * @param {number} collectCap 当前阶段允许该根目录累计采集的上限
    */
-  function scanDirectory(state, currentDir, depth) {
+  function scanDirectory(state, currentDir, depth, collectCap) {
+    if (isTimeExpired()) return;
+
     let entries;
     try {
       entries = readdirSync(currentDir, { withFileTypes: true });
@@ -315,12 +321,16 @@ export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
     }
 
     const subDirs = [];
+    let inspected = 0;
 
     for (const entry of entries) {
-      if (results.length >= HARD_COLLECT_CAP) break;
+      if (state.collected >= collectCap || results.length >= HARD_COLLECT_CAP) break;
+      if ((inspected & 63) === 0 && isTimeExpired()) break;
+      inspected += 1;
 
       const fullPath = join(currentDir, entry.name);
 
+      // Dirent.isDirectory()/isFile() 对符号链接均返回 false，因此无需逐文件重复 realpathSync
       if (entry.isDirectory()) {
         if (depth < maxDepth && !entry.name.startsWith('.') && !SKIP_DIRS.has(entry.name.toLowerCase())) {
           subDirs.push(fullPath);
@@ -332,26 +342,26 @@ export function scanWorkspaceFiles(workspaceUris = [], options = {}) {
       if (isIgnoredTempFile(entry.name)) continue;
 
       const ext = extname(entry.name).toLowerCase();
-      const kind = SUPPORTED_EXTS.get(ext);
+      const kind = SUPPORTED_FORMATS.get(ext);
       if (!kind) continue;
 
-      let realFile;
+      if (isForbiddenSystemPath(fullPath)) continue;
+
       let stat;
       try {
-        realFile = realpathSync(fullPath);
-        stat = statSync(realFile);
+        stat = statSync(fullPath);
         if (!stat.isFile()) continue;
       } catch {
         continue;
       }
 
-      const fileKey = process.platform === 'win32' ? realFile.toLowerCase() : realFile;
+      const fileKey = normalizePathKey(fullPath);
       if (seenFiles.has(fileKey)) continue;
       seenFiles.add(fileKey);
 
       state.collected += 1;
       results.push({
-        path: realFile,
+        path: fullPath,
         name: entry.name,
         ext,
         kind,

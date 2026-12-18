@@ -4729,14 +4729,15 @@ describe('插件元数据、扩展名清单与文档链接一致性守卫', () =
     const sidecar = JSON.parse(readFileSync(join(repoRoot, 'sidecars/viewer/sidecar.json'), 'utf8'));
     const sidecarExts = [...sidecar.ui_config.views[0].file_extensions].sort();
 
+    const formatsSrc = readFileSync(join(repoRoot, 'server/formats.mjs'), 'utf8');
     const pathSecuritySrc = readFileSync(join(repoRoot, 'server/pathSecurity.mjs'), 'utf8');
     const scannerSrc = readFileSync(join(repoRoot, 'server/workspaceScanner.mjs'), 'utf8');
 
-    const securityExts = extractMapExtensions(pathSecuritySrc, 'SUPPORTED_FORMATS');
-    const scannerExts = extractMapExtensions(scannerSrc, 'SUPPORTED_EXTS');
+    const formatExts = extractMapExtensions(formatsSrc, 'SUPPORTED_FORMATS');
 
-    assert.deepEqual(securityExts, sidecarExts, 'pathSecurity.mjs 与 sidecar.json 扩展名不一致');
-    assert.deepEqual(scannerExts, sidecarExts, 'workspaceScanner.mjs 与 sidecar.json 扩展名不一致');
+    assert.deepEqual(formatExts, sidecarExts, 'server/formats.mjs 与 sidecar.json 扩展名不一致');
+    assert.match(pathSecuritySrc, /from\s+['"]\.\/formats\.mjs['"]/, 'pathSecurity.mjs 应复用 server/formats.mjs');
+    assert.match(scannerSrc, /from\s+['"]\.\/formats\.mjs['"]/, 'workspaceScanner.mjs 应复用 server/formats.mjs');
 
     const expectedLink = '[File Preview](sidecar://file-preview/viewer/?auto_open=false)';
     for (const relPath of ['rules/AGENTS.md', 'skills/file-preview/SKILL.md']) {
@@ -4774,6 +4775,490 @@ describe('插件元数据、扩展名清单与文档链接一致性守卫', () =
     }
   });
 });
+
+describe('全面审查与 Debug 专项回归测试（安全、竞态、样式、渲染器与 Word）', () => {
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+
+  it('pathSecurity 拦截 UNC 路径、相对路径及危险根白名单，并规范化 Windows 长路径前缀', async () => {
+    const { resolveRootSets } = await import('../server/pathSecurity.mjs');
+    assert.throws(() => parseInputPath('\\\\192.0.2.1\\share\\a.pdf'), (err) => err?.status === 400 || err?.status === 403);
+    assert.throws(() => parseInputPath('//192.0.2.1/share/a.pdf'), (err) => err?.status === 400 || err?.status === 403);
+    assert.throws(() => parseInputPath('file://192.0.2.1/share/a.pdf'), (err) => err?.status === 400 || err?.status === 403);
+    assert.throws(() => parseInputPath('./relative.pdf'), (err) => err?.status === 400);
+
+    if (process.platform === 'win32') {
+      assert.equal(parseInputPath('\\\\?\\C:\\temp\\demo.pdf'), 'C:\\temp\\demo.pdf');
+      const { workspaceRoots } = resolveRootSets(['C:\\', 'C:\\Windows', '\\\\evil\\share']);
+      assert.equal(workspaceRoots.length, 0, '盘符根、系统目录与 UNC 路径不得进入 workspaceRoots');
+    } else {
+      const { workspaceRoots } = resolveRootSets(['/', '/etc', '/proc']);
+      assert.equal(workspaceRoots.length, 0, '根目录与敏感系统目录不得进入 workspaceRoots');
+    }
+  });
+
+  it('htmlServer /m/ 拦截敏感隐藏文件与私钥、附加 Referrer-Policy 与 SVG CSP，并拒绝目录挂载与 Range TOCTOU', async () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'fp-audit-sec-'));
+    try {
+      const wsDir = join(tempRoot, 'ws');
+      mkdirSync(join(wsDir, '.git'), { recursive: true });
+      mkdirSync(join(wsDir, 'fake.html'), { recursive: true });
+      writeFileSync(join(wsDir, 'index.html'), '<h1>ok</h1>');
+      writeFileSync(join(wsDir, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"></svg>');
+      writeFileSync(join(wsDir, '.env'), 'SECRET=123');
+      writeFileSync(join(wsDir, '.git', 'config'), '[core]');
+      writeFileSync(join(wsDir, 'private.key'), 'KEY');
+
+      await assert.rejects(
+        () => mountHtmlTarget(join(wsDir, 'fake.html'), [wsDir]),
+        (err) => err?.status === 400 || err?.status === 404,
+      );
+
+      const mounted = await mountHtmlTarget(join(wsDir, 'index.html'), [wsDir]);
+      const htmlRes = await fetch(mounted.url);
+      assert.equal(htmlRes.status, 200);
+      assert.equal(htmlRes.headers.get('referrer-policy'), 'no-referrer');
+
+      const svgRes = await fetch(new URL('./icon.svg', mounted.url).href);
+      assert.equal(svgRes.status, 200);
+      assert.match(svgRes.headers.get('content-security-policy') ?? '', /default-src 'none'/);
+      assert.equal(svgRes.headers.get('referrer-policy'), 'no-referrer');
+
+      for (const secretRel of ['.env', '.git/config', 'private.key']) {
+        const res = await fetch(new URL(`./${secretRel}`, mounted.url).href);
+        assert.equal(res.status, 403, `/m/ 应拦截敏感文件 ${secretRel}`);
+      }
+
+      // Range 挂载后目标文件被删除 -> 应返回 404（TOCTOU 防护）
+      const pdfFile = join(wsDir, 'vanish.pdf');
+      writeFileSync(pdfFile, Buffer.from('%PDF-1.7-test'));
+      const pdfMounted = await mountPdfTarget(pdfFile);
+      rmSync(pdfFile);
+      const afterDel = await fetch(pdfMounted.url);
+      assert.equal(afterDel.status, 404);
+    } finally {
+      await closeHtmlServer();
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('workspaceScanner 严格执行阶段配额、小 limit 类型轮转与参数钳制', () => {
+    const tempRoot = mkdtempSync(join(tmpdir(), 'fp-audit-scan-'));
+    try {
+      const rootA = join(tempRoot, 'rootA');
+      const rootB = join(tempRoot, 'rootB');
+      mkdirSync(rootA, { recursive: true });
+      mkdirSync(rootB, { recursive: true });
+
+      // RootA 平铺 1200 张图片（超过两根均分预算 1000），不应饿死 RootB 的 PDF
+      for (let i = 0; i < 1200; i += 1) {
+        writeFileSync(join(rootA, `img-${String(i).padStart(4, '0')}.png`), 'x');
+      }
+      writeFileSync(join(rootB, 'report.pdf'), '%PDF-1.7');
+
+      const balanced = scanWorkspaceFiles([rootA, rootB], { limit: 50 });
+      assert.ok(
+        balanced.some((item) => item.name === 'report.pdf'),
+        'RootA 顶层平铺大量文件时不得饿死 RootB',
+      );
+
+      // limit 小于类型总数时，应按类型轮转覆盖多种格式而非被最新单类型霸榜
+      const mixedDir = join(tempRoot, 'mixed');
+      mkdirSync(mixedDir, { recursive: true });
+      const now = Date.now() / 1000;
+      const files = [
+        ['old.pdf', now - 50],
+        ['old.docx', now - 40],
+        ['old.pptx', now - 30],
+        ['old.xlsx', now - 20],
+        ['new1.png', now - 3],
+        ['new2.png', now - 2],
+        ['new3.png', now - 1],
+      ];
+      for (const [name, t] of files) {
+        const p = join(mixedDir, name);
+        writeFileSync(p, 'x');
+        utimesSync(p, t, t);
+      }
+      const small = scanWorkspaceFiles([mixedDir], { limit: 3 });
+      const kinds = new Set(small.map((f) => f.kind));
+      assert.equal(small.length, 3);
+      assert.equal(kinds.size, 3, 'limit < byKind.size 时应轮转覆盖 3 种不同类型');
+
+      // 参数钳制：超大 limit 被限制不超过 500
+      const clamped = scanWorkspaceFiles([rootA], { limit: 99999, maxDepth: 99 });
+      assert.ok(clamped.length <= 500);
+    } finally {
+      rmSync(tempRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('CSS 与组件关键回归守卫：禁止 light-dark 数值、修复关闭按钮类名与样式层叠', () => {
+    const liquidGlassCss = readFileSync(join(repoRoot, 'src/styles/liquid-glass.css'), 'utf8');
+    assert.doesNotMatch(
+      liquidGlassCss,
+      /light-dark\(\s*\d/,
+      'liquid-glass.css 严禁对数字使用 light-dark()，否则会触发 IACVT 使 backdrop-filter 失效',
+    );
+
+    const popoverTs = readFileSync(join(repoRoot, 'src/components/AppearancePopover.ts'), 'utf8');
+    assert.ok(
+      popoverTs.includes("setAttribute('popover', 'manual')"),
+      'AppearancePopover 应使用 popover="manual" 避免二次点击闪开',
+    );
+    assert.ok(!popoverTs.includes("'fp-icon-btn'"), 'AppearancePopover 关闭按钮应使用 fc-icon-btn');
+
+    const renderersCss = readFileSync(join(repoRoot, 'src/renderers/renderers.css'), 'utf8');
+    const searchHitIdx = renderersCss.indexOf('.fp-excel-cell.fp-excel-search-hit');
+    const selectedIdx = renderersCss.indexOf('.fp-excel-cell.is-selected');
+    assert.ok(searchHitIdx >= 0 && selectedIdx > searchHitIdx, '.fp-excel-cell.is-selected 应位于 search-hit 之后');
+    assert.match(renderersCss, /\.fp-html-gutter\s*\{[^}]*position:\s*sticky;/s, '.fp-html-gutter 应使用 sticky 吸顶');
+  });
+
+  it('rendererCommon 工具函数与 dragPanner 窗口外松手防粘滞回归测试', async () => {
+    const { formatFileSize, formatDuration, isEditableTarget, isRendererShortcutActive } = await import(
+      '../src/utils/rendererCommon.ts'
+    );
+    assert.equal(formatFileSize(512), '512 B');
+    assert.equal(formatFileSize(1536), '1.5 KB');
+    assert.equal(formatFileSize(2 * 1024 * 1024), '2.00 MB');
+    assert.equal(formatFileSize(1.5 * 1024 * 1024 * 1024), '1.50 GB');
+    assert.equal(formatDuration(65), '01:05');
+    assert.equal(formatDuration(3661), '1:01:01');
+
+    assert.equal(isEditableTarget({ tagName: 'INPUT' }), true);
+    assert.equal(isEditableTarget({ tagName: 'DIV', isContentEditable: true }), true);
+    assert.equal(
+      isEditableTarget({
+        tagName: 'DIV',
+        closest: (sel) => (sel.includes('textbox') ? {} : null),
+      }),
+      true,
+    );
+    assert.equal(isEditableTarget({ tagName: 'DIV', closest: () => null }), false);
+
+    const prevDocument = globalThis.document;
+    try {
+      globalThis.document = { querySelector: (sel) => (sel === 'dialog[open]' ? {} : null) };
+      assert.equal(
+        isRendererShortcutActive({ isConnected: true, closest: () => null }),
+        false,
+        '打开 dialog[open] 抽屉时应屏蔽渲染器全局快捷键',
+      );
+      globalThis.document = { querySelector: () => null };
+      assert.equal(isRendererShortcutActive({ isConnected: true, closest: () => null }), true);
+    } finally {
+      globalThis.document = prevDocument;
+    }
+
+    // dragPanner: 拖动期间若 buttons 归零（窗口外松手）应自动终止拖拽
+    const { createDragPanner } = await import('../src/utils/dragPanner.ts');
+    const listeners = new Map();
+    const eventTarget = {
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type).add(fn);
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn);
+      },
+    };
+    const classes = new Set();
+    const container = {
+      scrollLeft: 50,
+      scrollTop: 50,
+      scrollWidth: 500,
+      scrollHeight: 500,
+      clientWidth: 200,
+      clientHeight: 200,
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
+      classList: {
+        add: (c) => classes.add(c),
+        remove: (c) => classes.delete(c),
+        toggle: (c, f) => (f ? classes.add(c) : classes.delete(c)),
+        contains: (c) => classes.has(c),
+      },
+    };
+    const panner = createDragPanner({
+      getScrollContainer: () => container,
+      isEnabled: () => true,
+      eventTarget,
+    });
+    panner.handleMouseDown({
+      button: 1,
+      clientX: 40,
+      clientY: 40,
+      target: container,
+      preventDefault() {},
+    });
+    for (const fn of listeners.get('mousemove') ?? []) {
+      fn({ buttons: 4, clientX: 20, clientY: 20, preventDefault() {} });
+    }
+    assert.equal(classes.has('is-panning'), true);
+    // 窗口外松手再移回（buttons === 0）
+    for (const fn of listeners.get('mousemove') ?? []) {
+      fn({ buttons: 0, clientX: 10, clientY: 10, preventDefault() {} });
+    }
+    assert.equal(classes.has('is-panning'), false, '窗口外松手后 buttons=0 应立即结束平移');
+    panner.destroy();
+  });
+
+  it('Word 回归：混合字号段落不放大继承正文、AlternateContent 表格不破坏后续表头、嵌套域不漏输出且 NUMPAGES 默认十进制', async () => {
+    const {
+      normalizeDocxAutoLineHeight,
+      collectDocxPaginationMeta,
+      DOCX_TBL_HEADER_CLASS,
+      DOCX_TR_CANT_SPLIT_CLASS,
+    } = await import('../src/utils/docxPaginator.ts');
+    const {
+      preprocessDocxPageFields,
+      resolveDocxPageFields,
+      DOCX_PAGE_FIELD_TOKEN,
+      DOCX_NUMPAGES_FIELD_TOKEN,
+    } = await import('../src/utils/docxPageFields.ts');
+    const { collectDocxCjkLayout } = await import('../src/utils/docxCjkLayout.ts');
+
+    // 1. 混合字号段落：存在未显式设 fontSize 的继承正文 span + 显式大号强调 span -> 不得把大号反写到 <p>
+    const stage = {
+      children: [],
+      appendChild(el) {
+        this.children.push(el);
+      },
+      removeChild(el) {
+        this.children = this.children.filter((c) => c !== el);
+      },
+      querySelectorAll(sel) {
+        if (sel === 'style') return [];
+        if (sel === 'p') return [mixedPara];
+        return [];
+      },
+    };
+    const inheritedSpan = {
+      tagName: 'SPAN',
+      nodeType: 1,
+      style: {},
+      textContent: '普通正文',
+      childNodes: [{ nodeType: 3, textContent: '普通正文' }],
+    };
+    const bigSpan = {
+      tagName: 'SPAN',
+      nodeType: 1,
+      style: { fontSize: '24px', fontFamily: 'Consolas' },
+      textContent: '大号词',
+      childNodes: [{ nodeType: 3, textContent: '大号词' }],
+    };
+    const mixedPara = {
+      tagName: 'P',
+      nodeType: 1,
+      style: { lineHeight: '1.5' },
+      textContent: '普通正文大号词',
+      childNodes: [inheritedSpan, bigSpan],
+      attrs: new Map(),
+      getAttribute(k) {
+        return this.attrs.get(k) ?? null;
+      },
+      setAttribute(k, v) {
+        this.attrs.set(k, v);
+      },
+      closest: () => null,
+      querySelectorAll(sel) {
+        if (sel === 'span') return [inheritedSpan, bigSpan];
+        return [];
+      },
+    };
+    inheritedSpan.parentElement = mixedPara;
+    bigSpan.parentElement = mixedPara;
+
+    const prevDocument = globalThis.document;
+    const prevGcs = globalThis.getComputedStyle;
+    globalThis.document = {
+      createElement: (tag) => ({
+        tagName: tag.toUpperCase(),
+        style: {},
+        children: [],
+        textContent: '',
+        appendChild(c) {
+          this.children.push(c);
+        },
+        remove() {},
+        getBoundingClientRect: () => ({ top: 0, bottom: 120, height: 120 }),
+      }),
+    };
+    globalThis.getComputedStyle = (el) => ({
+      fontSize: el.style?.fontSize || '14px',
+      fontFamily: el.style?.fontFamily || '"Times New Roman"',
+      lineHeight: el.style?.lineHeight || 'normal',
+      verticalAlign: 'baseline',
+    });
+    try {
+      normalizeDocxAutoLineHeight(stage);
+      assert.equal(mixedPara.style.fontSize, undefined, '存在继承字号 span 时不得把大号字反写到 <p>');
+      assert.equal(mixedPara.style.fontFamily, undefined, '存在继承字体 span 时不得把强调字体反写到 <p>');
+    } finally {
+      globalThis.document = prevDocument;
+      globalThis.getComputedStyle = prevGcs;
+    }
+
+    // 2. XML 中含 <mc:AlternateContent> 表格时，正文后续表格仍正确获取 tblHeader / cantSplit
+    const mkXml = (localName, children = [], attrs = []) => ({
+      localName,
+      nodeName: localName,
+      nodeType: 1,
+      children,
+      childNodes: children,
+      attributes: attrs,
+    });
+    const xmlBody = mkXml('body', [
+      mkXml('p', [
+        mkXml('r', [
+          mkXml('AlternateContent', [
+            mkXml('Choice', [mkXml('tbl', [mkXml('tr'), mkXml('tr')])]),
+            mkXml('Fallback', [mkXml('tbl', [mkXml('tr')])]),
+          ]),
+        ]),
+      ]),
+      mkXml('tbl', [
+        mkXml('tr', [mkXml('trPr', [mkXml('tblHeader'), mkXml('cantSplit')])]),
+        mkXml('tr', [mkXml('trPr', [])]),
+      ]),
+    ]);
+    const astTr0 = { type: 'row', children: [] };
+    const astTr1 = { type: 'row', children: [] };
+    const doc = {
+      documentPart: {
+        body: {
+          children: [
+            { type: 'paragraph', children: [{ type: 'run', children: [{ type: 'table', children: [{ type: 'row', children: [] }] }] }] },
+            { type: 'table', children: [astTr0, astTr1] },
+          ],
+        },
+        _xmlDocument: { firstElementChild: mkXml('document', [xmlBody]) },
+      },
+      stylesPart: { styles: [] },
+    };
+    collectDocxPaginationMeta(doc);
+    assert.match(astTr0.className ?? '', new RegExp(DOCX_TBL_HEADER_CLASS));
+    assert.match(astTr0.className ?? '', new RegExp(DOCX_TR_CANT_SPLIT_CLASS));
+
+    // 3. 嵌套域 { IF { PAGE } > 1 } 不输出裸 PAGE，且 lowerRoman 节中 NUMPAGES 默认十进制
+    const nestedPara = {
+      type: 'paragraph',
+      children: [
+        { type: 'run', children: [{ type: 'complexField', charType: 'begin' }] },
+        { type: 'run', children: [{ type: 'complexField', charType: 'begin' }] },
+        { type: 'run', children: [{ type: 'complexField', instruction: ' PAGE ' }] },
+        { type: 'run', children: [{ type: 'complexField', charType: 'end' }] },
+        { type: 'run', children: [{ type: 'complexField', charType: 'separate' }] },
+        { type: 'run', children: [{ type: 'text', text: 'OK' }] },
+        { type: 'run', children: [{ type: 'complexField', charType: 'end' }] },
+      ],
+    };
+    const numPagesPara = {
+      type: 'paragraph',
+      children: [
+        { type: 'simpleField', instruction: ' NUMPAGES ', children: [{ type: 'run', cssStyle: { color: '#333' }, children: [{ type: 'text', text: '1' }] }] },
+      ],
+    };
+    const fieldDoc = {
+      documentPart: {
+        body: {
+          sectProps: { pageNumber: { format: 'lowerRoman', start: 1 } },
+          children: [nestedPara, numPagesPara],
+        },
+      },
+      headersPart: [],
+      footersPart: [],
+    };
+    const fieldMeta = preprocessDocxPageFields(fieldDoc);
+    // 嵌套在 IF 内的 PAGE 不应被替换为可见占位符
+    const nestedJson = JSON.stringify(nestedPara);
+    assert.ok(!nestedJson.includes(DOCX_PAGE_FIELD_TOKEN), '嵌套域内的 PAGE 不应输出为可见文本');
+    // simpleField 应保留原 run 的 cssStyle
+    assert.equal(numPagesPara.children[0].cssStyle?.color, '#333');
+    // lowerRoman 节内 NUMPAGES 默认按十进制输出 '3' 而非 'iii'
+    const mockSections = [0, 1, 2].map(() => {
+      const span = {
+        textContent: DOCX_NUMPAGES_FIELD_TOKEN,
+        childNodes: [{ nodeType: 3, nodeValue: DOCX_NUMPAGES_FIELD_TOKEN }],
+      };
+      return {
+        className: 'docx',
+        querySelectorAll: (sel) => (sel === 'header, footer' ? [] : []),
+        _span: span,
+      };
+    });
+    // 验证 resolveDocxPageFields 在 TreeWalker 下把 NUMPAGES 渲染为十进制 '3'
+    const numStage = {
+      querySelectorAll: (sel) => (sel === 'section.docx' ? mockSections : []),
+    };
+    const textNodes = mockSections.map((s) => s._span.childNodes[0]);
+    const prevDoc2 = globalThis.document;
+    const prevNF = globalThis.NodeFilter;
+    globalThis.NodeFilter = { SHOW_TEXT: 4 };
+    globalThis.document = {
+      createTreeWalker: (sec) => {
+        const tn = sec._span.childNodes[0];
+        let done = false;
+        return {
+          nextNode() {
+            if (done) return null;
+            done = true;
+            return tn;
+          },
+        };
+      },
+    };
+    try {
+      resolveDocxPageFields(numStage, fieldMeta);
+      assert.equal(textNodes[0].nodeValue, '3', 'lowerRoman 节中未指定格式开关的 NUMPAGES 应输出十进制 3');
+    } finally {
+      globalThis.document = prevDoc2;
+      globalThis.NodeFilter = prevNF;
+    }
+
+    // 4. docxCjkLayout 遇 <mc:AlternateContent> 优先选 Fallback（对齐 docx-preview）
+    const cjkXmlBody = mkXml('body', [
+      mkXml('p', [
+        mkXml('r', [
+          mkXml('AlternateContent', [
+            mkXml('Choice', [
+              mkXml('txbxContent', [
+                mkXml('p', [mkXml('pPr', [mkXml('ind', [], [{ name: 'w:firstLineChars', value: '500' }])])]),
+              ]),
+            ]),
+            mkXml('Fallback', [
+              mkXml('txbxContent', [
+                mkXml('p', [mkXml('pPr', [mkXml('ind', [], [{ name: 'w:firstLineChars', value: '200' }])])]),
+              ]),
+            ]),
+          ]),
+        ]),
+      ]),
+    ]);
+    const tbPara = { type: 'paragraph', children: [] };
+    const cjkDoc = {
+      documentPart: {
+        body: {
+          children: [
+            {
+              type: 'paragraph',
+              children: [{ type: 'run', children: [{ type: 'vmlElement', children: [tbPara] }] }],
+            },
+          ],
+        },
+        _xmlDocument: { firstElementChild: mkXml('document', [cjkXmlBody]) },
+      },
+      stylesPart: { styles: [] },
+    };
+    const cjkMeta = await collectDocxCjkLayout(cjkDoc);
+    const tbEntry = Array.from(cjkMeta.patches.values()).find((e) => e.textIndent?.kind === 'chars');
+    assert.equal(
+      tbEntry?.textIndent?.kind === 'chars' ? tbEntry.textIndent.value : null,
+      2,
+      'AlternateContent 应优先走 Fallback 分支（2 字符缩进而非 Choice 的 5 字符）',
+    );
+  });
+});
+
 
 
 

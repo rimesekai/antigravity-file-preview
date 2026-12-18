@@ -16,6 +16,7 @@
           root.dataset.theme = themePref;
           root.dataset.resolvedTheme = themePref;
         }
+        var hasLiquidGlassPref = false;
         var rawPrefs = localStorage.getItem('file-preview:appearance-prefs');
         if (rawPrefs) {
           var prefs = JSON.parse(rawPrefs);
@@ -23,8 +24,14 @@
             if (prefs.seedId) root.dataset.seedId = String(prefs.seedId);
             if (prefs.colorStyle) root.dataset.colorStyle = String(prefs.colorStyle);
             if (typeof prefs.pureBlack === 'boolean') root.dataset.pureBlack = String(prefs.pureBlack);
-            if (typeof prefs.liquidGlass === 'boolean') root.dataset.liquidGlass = String(prefs.liquidGlass);
+            if (typeof prefs.liquidGlass === 'boolean') {
+              root.dataset.liquidGlass = String(prefs.liquidGlass);
+              hasLiquidGlassPref = true;
+            }
           }
+        }
+        if (!hasLiquidGlassPref) {
+          root.dataset.liquidGlass = 'true';
         }
       } catch (e) {}
     })();

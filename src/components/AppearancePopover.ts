@@ -46,7 +46,7 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
   panelEl.setAttribute('aria-modal', 'false');
 
   if (SUPPORTS_POPOVER) {
-    panelEl.setAttribute('popover', 'auto');
+    panelEl.setAttribute('popover', 'manual');
   } else {
     panelEl.hidden = true;
   }
@@ -58,7 +58,7 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
   titleEl.className = 'fp-pop-title';
   const closeBtn = document.createElement('button');
   closeBtn.type = 'button';
-  closeBtn.className = 'fp-icon-btn';
+  closeBtn.className = 'fc-icon-btn';
   closeBtn.appendChild(createIcon('close', 15));
   headerEl.append(titleEl, closeBtn);
 
@@ -203,7 +203,7 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
     textCol.append(title, sub);
 
     const switchWrap = document.createElement('span');
-    switchWrap.className = 'fc-switch fc-switch--sm';
+    switchWrap.className = 'fc-switch';
     const input = document.createElement('input');
     input.type = 'checkbox';
     input.id = id;
@@ -321,11 +321,10 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
     const gap = 8;
     const edgeMargin = 10;
 
-    // 先测量面板尺寸
+    // 使用不受 @starting-style 缩放影响的布局盒尺寸测量高度
     const panelWidth = Math.min(316, Math.max(240, vw - edgeMargin * 2));
     panelEl.style.width = `${panelWidth}px`;
-    const panelRect = panelEl.getBoundingClientRect();
-    const panelHeight = panelRect.height || 390;
+    const panelHeight = panelEl.offsetHeight || 390;
 
     const spaceBelow = vh - rect.bottom - edgeMargin;
     const spaceAbove = rect.top - edgeMargin;
@@ -416,7 +415,7 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
   };
 
   const handleDocumentPointerDown = (event: PointerEvent) => {
-    if (SUPPORTS_POPOVER || !isOpen()) return;
+    if (!isOpen()) return;
     const target = event.target as Node | null;
     if (!target) return;
     if (panelEl.contains(target) || currentAnchor?.contains(target)) return;
@@ -425,6 +424,7 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
 
   const handleKeyDown = (event: KeyboardEvent) => {
     if (event.key === 'Escape' && isOpen()) {
+      event.preventDefault();
       const restore = currentAnchor;
       close();
       restore?.focus();
@@ -439,9 +439,8 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
 
   if (SUPPORTS_POPOVER) {
     panelEl.addEventListener('toggle', handleToggleEvent);
-  } else {
-    document.addEventListener('pointerdown', handleDocumentPointerDown, true);
   }
+  document.addEventListener('pointerdown', handleDocumentPointerDown, true);
   window.addEventListener('keydown', handleKeyDown);
   window.addEventListener('resize', handleResize);
 
@@ -460,9 +459,8 @@ export function createAppearancePopover(hostEl: HTMLElement = document.body): Ap
       stopLocaleSync();
       if (SUPPORTS_POPOVER) {
         panelEl.removeEventListener('toggle', handleToggleEvent);
-      } else {
-        document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
       }
+      document.removeEventListener('pointerdown', handleDocumentPointerDown, true);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('resize', handleResize);
       styleIndicator.destroy();

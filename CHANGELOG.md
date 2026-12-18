@@ -1,5 +1,29 @@
 # 更新日志 / Changelog
 
+## v0.5.8 (2026-12-18)
+
+### 全面审查、稳定性加固与性能优化 / Comprehensive Audit, Stability & Performance
+- **后端安全边界、流式句柄与架构收敛（`server/formats.mjs`、`server/pathSecurity.mjs`、`server/htmlServer.mjs`、`server/workspaceScanner.mjs`、`server/index.mjs`）**：
+  - 抽离 `server/formats.mjs` 作为扩展名、MIME（补齐 `.pdf`/`.txt`/`.xml`/`.otf`/`.csv`/`.map`）、分级大小上限与流式挂载配置的单一事实源，收敛 4 套重复 Range 挂载路由；
+  - 统一 `streamFileResponse` 在客户端断开/中止时主动 `stream.destroy()` 并在 `open` 后写响应头，根治视频/PDF 快进拖动导致的 FD 泄漏与 Windows 文件锁死；
+  - 加固路径安全与 HTML 预览沙箱：拦截 Windows UNC 路径、相对路径与危险根目录白名单，`/m/` 拒绝 `.env`/`.git`/`.ssh`/`.npmrc`/私钥文件并补充 `Referrer-Policy: no-referrer` 与 SVG CSP，Range 挂载增加读取前 `realpathSync` TOCTOU 复核；
+  - 优化工作区扫描器：钳制 `maxDepth`/`limit`、修复第一阶段单目录吃光多根预算、小 `limit` 改为多类型轮转、增加目录数/耗时熔断；补齐 `revealFileInExplorer` `spawn` 错误监听、`SIGINT`/`SIGTERM` 优雅关闭与 `install-local`/`pack-release` 打包细节修复；
+- **主控状态竞态、毛玻璃与交互修复（`src/main.ts`、`src/services/*`、`src/components/*`、`src/styles/*`）**：
+  - 修复 `liquid-glass.css` 对数值非法使用 `light-dark()` 触发 IACVT 导致毛玻璃 `backdrop-filter` 失效；
+  - 修复外观面板（`AppearancePopover`）使用 `popover="auto"` 致二次点击闪开无法关闭、关闭按钮类名缺失与缩放期定位失真；
+  - 全链路补齐 `AbortController` 与请求超时，修复自动刷新与手动刷新竞态卡死 loading、错误页返回列表 stale 响应劫持、`refreshWorkspaceList` 并发覆写与 `onSearch` 渲染器竞态；
+  - 消除 `themeSync` `MutationObserver` 自激重入、`liquidGlass` 缩放高频重绘与 `Toolbar`/`WorkspaceBrowser` 无关全量 DOM 重建；在抽屉模式补齐刷新按钮，修复深色模式 `.fp-sent-badge` 对比度、`dragPanner` 窗口外松手粘滞与极窄侧边栏工具栏溢出；
+- **非 Word 渲染器内存与并发修复（`src/renderers/*`、`src/utils/rendererCommon.ts`）**：
+  - 抽离 `src/utils/rendererCommon.ts`，统一跨渲染器工具与 `<dialog open>` 快捷键屏蔽守卫；
+  - PDF 引入 per-page `renderSeq` + 离屏双缓冲 Canvas 立即置零回收、缩略图 `RenderTask` 取消与 `page.cleanup()`、跨 `<span>` 搜索高亮；
+  - PPT 原地自动刷新改为离屏预解析成功后再替换视图消除白屏，合并 `viewOpSeq` 修复缩放微任务竞态并补齐 `highlightSeq`；
+  - Excel 引入总单元格预算防止宽表 DOM 爆炸、O(1) 高亮/表头清理、UTF-16 BOM 解码与合并单元格搜索归一化；修复图片/音视频 Blob URL 泄漏、销毁期竞态与 HTML 切模式旧 `iframe` 残留；
+- **Word 分页与排版子系统清理加速（`src/renderers/wordRenderer.ts`、`src/utils/docx*.ts`）**：
+  - 抽离 `src/utils/docxDomUtils.ts`；搜索高亮排除 `<svg>`/`<math>` 非 XHTML 子树，全量追踪回收 `docx-preview` 生成的 `blob:` URL，滚动页码升级二分定位；
+  - `normalizeDocxAutoLineHeight` 保护混合字号继承正文并重构为三阶段批量读写/单容器字体 probe 消除 O(N) 强制回流；`splitParagraph` 修复零矩形负值、空头切分与 UTF-16 代理对截断；
+  - `collectXmlTableRowFlags` 与 `docxCjkLayout` 对齐 `AlternateContent` `Fallback` 分支并改为逐表配对；修复嵌套域漏输出、`NUMPAGES` 默认十进制、制表位 `pOffset` 符号反向与单次段落分桶扫描；
+- **测试覆盖**：在 `tests/server.test.mjs` 新增 6 项专项回归测试覆盖上述安全、竞态、CSS 守卫、渲染器与 Word 修复，全量 21 个套件共 78 项测试全部通过。
+
 ## v0.5.7 (2026-12-09)
 
 ### 修复与优化 / Fixes & Improvements

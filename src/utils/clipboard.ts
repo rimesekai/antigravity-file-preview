@@ -28,11 +28,11 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   const prevRanges: Range[] = [];
   if (prevSelection) {
     for (let i = 0; i < prevSelection.rangeCount; i++) {
-      prevRanges.push(prevSelection.getRangeAt(i));
+      prevRanges.push(prevSelection.getRangeAt(i).cloneRange());
     }
   }
 
-  textarea.focus();
+  textarea.focus({ preventScroll: true });
   textarea.select();
   textarea.setSelectionRange(0, textarea.value.length);
 

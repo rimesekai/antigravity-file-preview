@@ -579,6 +579,16 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
   let activeContainer: HTMLElement | null = null;
   let lastContainer: HTMLElement | null = null;
   let clickSuppressTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverRafId = 0;
+  let pendingHoverEvent: MouseEvent | null = null;
+
+  function cancelPendingHover(): void {
+    if (hoverRafId !== 0 && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(hoverRafId);
+    }
+    hoverRafId = 0;
+    pendingHoverEvent = null;
+  }
 
   function clearClickSuppressTimer(): void {
     if (clickSuppressTimer !== null) {
@@ -708,6 +718,7 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
       e.preventDefault?.();
     }
 
+    cancelPendingHover();
     clearClickSuppressTimer();
     suppressNextClick = false;
 
@@ -729,6 +740,10 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
 
   function handleMouseMove(e: MouseEvent): void {
     if (!isPressed || destroyed) {
+      return;
+    }
+    if (typeof e.buttons === 'number' && (e.buttons & 5) === 0) {
+      stopDrag(false);
       return;
     }
 
@@ -773,11 +788,7 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
     stopDrag(true);
   }
 
-  function handleHoverMove(e: MouseEvent): void {
-    if (destroyed || isPressed || (e.buttons & 1) !== 0) {
-      return;
-    }
-
+  function applyHoverMove(e: MouseEvent): void {
     const container = options.getScrollContainer();
     if (lastContainer && lastContainer !== container) {
       clearContainerClasses(lastContainer);
@@ -797,7 +808,32 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
     }
   }
 
+  function handleHoverMove(e: MouseEvent): void {
+    if (destroyed || isPressed || (e.buttons & 1) !== 0) {
+      return;
+    }
+
+    if (typeof requestAnimationFrame !== 'function') {
+      applyHoverMove(e);
+      return;
+    }
+
+    pendingHoverEvent = e;
+    if (hoverRafId === 0) {
+      hoverRafId = requestAnimationFrame(() => {
+        hoverRafId = 0;
+        const latest = pendingHoverEvent;
+        pendingHoverEvent = null;
+        if (!latest || destroyed || isPressed || (latest.buttons & 1) !== 0) {
+          return;
+        }
+        applyHoverMove(latest);
+      });
+    }
+  }
+
   function handleMouseLeave(): void {
+    cancelPendingHover();
     const container = options.getScrollContainer();
     removeClass(container, CLASS_OVER_TEXT);
     if (lastContainer && lastContainer !== container) {
@@ -834,6 +870,7 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
   }
 
   function reset(): void {
+    cancelPendingHover();
     clearClickSuppressTimer();
     suppressNextClick = false;
     const prevLast = lastContainer;
@@ -845,6 +882,7 @@ export function createDragPanner(options: DragPannerOptions): DragPannerControll
 
   function destroy(): void {
     destroyed = true;
+    cancelPendingHover();
     clearClickSuppressTimer();
     suppressNextClick = false;
     const prevLast = lastContainer;

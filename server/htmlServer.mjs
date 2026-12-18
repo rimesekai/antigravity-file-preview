@@ -3,53 +3,41 @@ import { createReadStream, realpathSync, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { basename, dirname, extname, relative, resolve, sep } from 'node:path';
 import {
+  RANGE_MOUNT_CONFIGS,
+  STATIC_MIME_TYPES,
+  SVG_CSP_HEADER,
+} from './formats.mjs';
+import {
   HttpError,
   findDeepestWorkspaceRoot,
   isForbiddenSystemPath,
   isPathWithinRoot,
+  stripExtendedLocalPrefix,
 } from './pathSecurity.mjs';
+
+export { STATIC_MIME_TYPES as MIME_TYPES };
 
 const MAX_ACTIVE_MOUNTS = 32;
 
-export const MIME_TYPES = Object.freeze({
-  '.html': 'text/html; charset=utf-8',
-  '.htm': 'text/html; charset=utf-8',
-  '.js': 'application/javascript; charset=utf-8',
-  '.mjs': 'application/javascript; charset=utf-8',
-  '.css': 'text/css; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.svg': 'image/svg+xml',
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.webp': 'image/webp',
-  '.bmp': 'image/bmp',
-  '.ico': 'image/x-icon',
-  '.avif': 'image/avif',
-  '.mp4': 'video/mp4',
-  '.webm': 'video/webm',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.m4a': 'audio/mp4',
-  '.ogg': 'audio/ogg',
-  '.flac': 'audio/flac',
-  '.woff': 'font/woff',
-  '.woff2': 'font/woff2',
-  '.ttf': 'font/ttf',
-  '.wasm': 'application/wasm',
-});
+const RANGE_PREFIX_RE = /^\/([pvai])\//;
+const RANGE_ROUTE_RE = /^\/([pvai])\/([0-9a-f]{48})\/([^/]+)$/;
+const HTML_MOUNT_ROUTE_RE = /^\/m\/([0-9a-f]{48})\/(.+)$/;
+
+const SENSITIVE_DOT_SEGMENTS = new Set(['.git', '.env', '.ssh', '.npmrc', '.aws']);
+const SENSITIVE_KEY_EXTS = new Set(['.pem', '.key']);
 
 /** @type {Map<string, { mountRoot: string, entryRelPath: string, createdAt: number }>} */
 const mounts = new Map();
 
-/** @type {Map<string, { filePath: string, fileName: string, size: number, contentType?: string, createdAt: number }>} */
-const pdfMounts = new Map();
-const videoMounts = new Map();
-const audioMounts = new Map();
-const imageMounts = new Map();
+/**
+ * 按前缀分组的四类 Range / 媒体挂载表（p/v/a/i）。
+ * @type {Map<string, Map<string, { filePath: string, fileName: string, size: number, contentType?: string, createdAt: number }>>}
+ */
+const rangeMountStores = new Map(
+  Object.keys(RANGE_MOUNT_CONFIGS).map((prefix) => [prefix, new Map()]),
+);
 
-const PDF_CORS_HEADERS = Object.freeze({
+const RANGE_CORS_HEADERS = Object.freeze({
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
   'Access-Control-Allow-Headers': 'Range, Content-Type, If-None-Match, If-Modified-Since',
@@ -61,6 +49,27 @@ let httpServer = null;
 /** @type {Promise<number> | null} */
 let listeningPromise = null;
 let serverPort = 0;
+let serverEpoch = 0;
+
+/**
+ * 写入或刷新 LRU Map 条目并按上限淘汰最旧键。
+ * @template K, V
+ * @param {Map<K, V>} map
+ * @param {K} key
+ * @param {V} val
+ * @param {number} [limit]
+ */
+function setLruEntry(map, key, val, limit = MAX_ACTIVE_MOUNTS) {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, val);
+  while (map.size > limit) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    map.delete(oldestKey);
+  }
+}
 
 function sendText(res, status, text, extraHeaders = {}) {
   res.writeHead(status, {
@@ -70,6 +79,84 @@ function sendText(res, status, text, extraHeaders = {}) {
     'Cache-Control': 'no-store',
   });
   res.end(text);
+}
+
+/**
+ * 统一文件流响应工具：
+ * - HEAD 与空文件 200 直接返回响应头，不打开文件描述符；
+ * - 等待 ReadStream 成功 open 后再发送响应头，避免错误分支成为死代码；
+ * - 绑定 res close / req aborted 立即销毁流，防止客户端断开或拖动进度条导致 FD 泄漏。
+ * @param {import('node:http').IncomingMessage} req
+ * @param {import('node:http').ServerResponse} res
+ * @param {string} filePath
+ * @param {{
+ *   status?: number,
+ *   headers: Record<string, string | number>,
+ *   errorHeaders?: Record<string, string>,
+ *   start?: number,
+ *   end?: number,
+ *   totalSize: number,
+ * }} options
+ */
+function streamFileResponse(req, res, filePath, options) {
+  const {
+    status = 200,
+    headers,
+    errorHeaders = {},
+    start,
+    end,
+    totalSize,
+  } = options;
+
+  if (req.method === 'HEAD' || (status === 200 && totalSize === 0)) {
+    res.writeHead(status, headers);
+    res.end();
+    return;
+  }
+
+  const streamOpts =
+    typeof start === 'number' && typeof end === 'number'
+      ? { start, end }
+      : { start: 0, end: totalSize - 1 };
+
+  const stream = createReadStream(filePath, streamOpts);
+
+  const destroyStream = () => {
+    if (!stream.destroyed) {
+      stream.destroy();
+    }
+  };
+
+  const cleanupListeners = () => {
+    res.off('close', destroyStream);
+    req.off('aborted', destroyStream);
+  };
+
+  res.on('close', destroyStream);
+  req.on('aborted', destroyStream);
+  stream.once('close', cleanupListeners);
+
+  stream.once('open', () => {
+    if (res.writableEnded || res.destroyed) {
+      destroyStream();
+      return;
+    }
+    res.writeHead(status, headers);
+    stream.pipe(res);
+  });
+
+  stream.on('error', (err) => {
+    cleanupListeners();
+    if (!res.headersSent) {
+      if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+        sendText(res, 404, 'Not Found', errorHeaders);
+      } else {
+        sendText(res, 500, 'Internal Server Error', errorHeaders);
+      }
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
 }
 
 /**
@@ -127,14 +214,12 @@ function parseByteRange(rangeHeader, totalSize) {
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
  * @param {string} rawPathname
- * @param {Map<string, { filePath: string, fileName: string, size: number, createdAt: number }>} mountMap
- * @param {'p' | 'v'} routePrefix
- * @param {string} contentType
+ * @param {'p' | 'v' | 'a' | 'i'} prefix
  */
-function handleRangeMountRequest(req, res, rawPathname, mountMap, routePrefix, contentType) {
+function handleRangeMountRequest(req, res, rawPathname, prefix) {
   if (req.method === 'OPTIONS') {
     res.writeHead(204, {
-      ...PDF_CORS_HEADERS,
+      ...RANGE_CORS_HEADERS,
       'Cache-Control': 'no-store',
     });
     res.end();
@@ -142,68 +227,80 @@ function handleRangeMountRequest(req, res, rawPathname, mountMap, routePrefix, c
   }
 
   if (req.method !== 'GET' && req.method !== 'HEAD') {
-    sendText(res, 405, 'Method Not Allowed', PDF_CORS_HEADERS);
+    sendText(res, 405, 'Method Not Allowed', RANGE_CORS_HEADERS);
     return;
   }
 
-  const routeRegex = new RegExp(`^\\/${routePrefix}\\/([0-9a-f]{48})\\/([^/]+)$`);
-  const match = routeRegex.exec(rawPathname);
-  if (!match) {
-    sendText(res, 404, 'Not Found', PDF_CORS_HEADERS);
+  const config = RANGE_MOUNT_CONFIGS[prefix];
+  const mountMap = rangeMountStores.get(prefix);
+  const match = RANGE_ROUTE_RE.exec(rawPathname);
+  if (!config || !mountMap || !match || match[1] !== prefix) {
+    sendText(res, 404, 'Not Found', RANGE_CORS_HEADERS);
     return;
   }
 
-  const mountId = match[1];
-  const rawFileName = match[2];
+  const mountId = match[2];
+  const rawFileName = match[3];
 
   let decodedName;
   try {
     decodedName = decodeURIComponent(rawFileName);
   } catch {
-    sendText(res, 400, 'Bad Request', PDF_CORS_HEADERS);
+    sendText(res, 400, 'Bad Request', RANGE_CORS_HEADERS);
     return;
   }
 
   const mount = mountMap.get(mountId);
   if (!mount || decodedName !== mount.fileName) {
-    sendText(res, 404, 'Mount Not Found', PDF_CORS_HEADERS);
+    sendText(res, 404, 'Mount Not Found', RANGE_CORS_HEADERS);
     return;
   }
 
   // 刷新 LRU 位置
-  mountMap.delete(mountId);
-  mountMap.set(mountId, mount);
+  setLruEntry(mountMap, mountId, mount);
 
-  if (isForbiddenSystemPath(mount.filePath)) {
-    sendText(res, 403, 'Forbidden', PDF_CORS_HEADERS);
+  // TOCTOU 防护：每次读取前重新核验真实路径未被替换且未命中受保护系统目录
+  let currentRealPath;
+  try {
+    currentRealPath = stripExtendedLocalPrefix(realpathSync(mount.filePath));
+  } catch (err) {
+    if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
+      sendText(res, 404, 'Not Found', RANGE_CORS_HEADERS);
+      return;
+    }
+    sendText(res, 403, 'Forbidden', RANGE_CORS_HEADERS);
+    return;
+  }
+
+  if (currentRealPath !== mount.filePath || isForbiddenSystemPath(currentRealPath)) {
+    sendText(res, 403, 'Forbidden', RANGE_CORS_HEADERS);
     return;
   }
 
   let stat;
   try {
-    stat = statSync(mount.filePath);
+    stat = statSync(currentRealPath);
   } catch {
-    sendText(res, 404, 'Not Found', PDF_CORS_HEADERS);
+    sendText(res, 404, 'Not Found', RANGE_CORS_HEADERS);
     return;
   }
 
   if (!stat.isFile()) {
-    sendText(res, 404, 'Not Found', PDF_CORS_HEADERS);
+    sendText(res, 404, 'Not Found', RANGE_CORS_HEADERS);
     return;
   }
 
   const totalSize = stat.size;
-  const resolvedContentType = mount.contentType || contentType;
+  const resolvedContentType = mount.contentType || config.defaultContentType;
+  const mimeExtraHeaders = config.extraHeadersByMime?.[resolvedContentType] || {};
   const baseHeaders = {
-    ...PDF_CORS_HEADERS,
+    ...RANGE_CORS_HEADERS,
     'Accept-Ranges': 'bytes',
     'Content-Type': resolvedContentType,
     'Content-Disposition': 'inline',
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'no-store',
-    ...(resolvedContentType === 'image/svg+xml'
-      ? { 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; img-src data:" }
-      : {}),
+    ...mimeExtraHeaders,
   };
 
   const rangeHeader = req.headers.range;
@@ -211,7 +308,7 @@ function handleRangeMountRequest(req, res, rawPathname, mountMap, routePrefix, c
     const parsed = parseByteRange(rangeHeader, totalSize);
     if (!parsed.ok) {
       res.writeHead(416, {
-        ...PDF_CORS_HEADERS,
+        ...RANGE_CORS_HEADERS,
         'Content-Range': `bytes */${totalSize}`,
         'Content-Type': 'text/plain; charset=utf-8',
         'X-Content-Type-Options': 'nosniff',
@@ -223,54 +320,52 @@ function handleRangeMountRequest(req, res, rawPathname, mountMap, routePrefix, c
 
     const { start, end } = parsed;
     const contentLength = end - start + 1;
-    res.writeHead(206, {
+    streamFileResponse(req, res, currentRealPath, {
+      status: 206,
+      headers: {
+        ...baseHeaders,
+        'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+        'Content-Length': contentLength,
+      },
+      errorHeaders: RANGE_CORS_HEADERS,
+      start,
+      end,
+      totalSize,
+    });
+    return;
+  }
+
+  streamFileResponse(req, res, currentRealPath, {
+    status: 200,
+    headers: {
       ...baseHeaders,
-      'Content-Range': `bytes ${start}-${end}/${totalSize}`,
-      'Content-Length': contentLength,
-    });
-
-    if (req.method === 'HEAD') {
-      res.end();
-      return;
-    }
-
-    const stream = createReadStream(mount.filePath, { start, end });
-    stream.on('error', () => {
-      if (!res.headersSent) {
-        sendText(res, 500, 'Internal Server Error', PDF_CORS_HEADERS);
-      } else {
-        res.destroy();
-      }
-    });
-    stream.pipe(res);
-    return;
-  }
-
-  res.writeHead(200, {
-    ...baseHeaders,
-    'Content-Length': totalSize,
+      'Content-Length': totalSize,
+    },
+    errorHeaders: RANGE_CORS_HEADERS,
+    totalSize,
   });
+}
 
-  if (req.method === 'HEAD' || totalSize === 0) {
-    res.end();
-    return;
+/**
+ * 判断路径段是否命中敏感隐藏目录/文件（.git/.env/.ssh/.npmrc/.aws）或私钥扩展名（.pem/.key）。
+ * @param {string} segment
+ * @returns {boolean}
+ */
+function isSensitiveSubresourceSegment(segment) {
+  const lower = segment.toLowerCase();
+  if (SENSITIVE_DOT_SEGMENTS.has(lower) || lower.startsWith('.env.')) {
+    return true;
   }
-
-  const stream = createReadStream(mount.filePath);
-  stream.on('error', () => {
-    if (!res.headersSent) {
-      sendText(res, 500, 'Internal Server Error', PDF_CORS_HEADERS);
-    } else {
-      res.destroy();
-    }
-  });
-  stream.pipe(res);
+  if (SENSITIVE_KEY_EXTS.has(extname(lower))) {
+    return true;
+  }
+  return false;
 }
 
 /**
  * 解码并校验挂载路径中的相对段，阻止 .. 穿越与空字节。
  * @param {string} rawRelPath
- * @returns {string[] | null}
+ * @returns {string[] | 'BAD_ENCODING' | null}
  */
 function parseSafeSegments(rawRelPath) {
   if (!rawRelPath) return null;
@@ -298,29 +393,21 @@ function parseSafeSegments(rawRelPath) {
 }
 
 /**
- * 处理独立端口 HTML 静态预览请求：GET/HEAD /m/<mountId>/<relPath...>
+ * 处理独立端口 HTML 静态预览与四类 Range 流式预览请求。
  * @param {import('node:http').IncomingMessage} req
  * @param {import('node:http').ServerResponse} res
  */
 function handlePreviewRequest(req, res) {
   const rawPathname = (req.url || '/').split('?')[0].split('#')[0];
-  if (rawPathname.startsWith('/p/')) {
-    handleRangeMountRequest(req, res, rawPathname, pdfMounts, 'p', 'application/pdf');
-    return;
-  }
 
-  if (rawPathname.startsWith('/v/')) {
-    handleRangeMountRequest(req, res, rawPathname, videoMounts, 'v', 'video/mp4');
-    return;
-  }
-
-  if (rawPathname.startsWith('/a/')) {
-    handleRangeMountRequest(req, res, rawPathname, audioMounts, 'a', 'audio/mpeg');
-    return;
-  }
-
-  if (rawPathname.startsWith('/i/')) {
-    handleRangeMountRequest(req, res, rawPathname, imageMounts, 'i', 'application/octet-stream');
+  const rangePrefixMatch = RANGE_PREFIX_RE.exec(rawPathname);
+  if (rangePrefixMatch) {
+    handleRangeMountRequest(
+      req,
+      res,
+      rawPathname,
+      /** @type {'p' | 'v' | 'a' | 'i'} */ (rangePrefixMatch[1]),
+    );
     return;
   }
 
@@ -329,7 +416,7 @@ function handlePreviewRequest(req, res) {
     return;
   }
 
-  const match = /^\/m\/([0-9a-f]{48})\/(.+)$/.exec(rawPathname);
+  const match = HTML_MOUNT_ROUTE_RE.exec(rawPathname);
   if (!match) {
     sendText(res, 404, 'Not Found');
     return;
@@ -345,15 +432,14 @@ function handlePreviewRequest(req, res) {
   }
 
   // 刷新 LRU 位置
-  mounts.delete(mountId);
-  mounts.set(mountId, mount);
+  setLruEntry(mounts, mountId, mount);
 
   const segments = parseSafeSegments(rawRelPath);
   if (segments === 'BAD_ENCODING') {
     sendText(res, 400, 'Bad Request');
     return;
   }
-  if (!segments) {
+  if (!segments || segments.some(isSensitiveSubresourceSegment)) {
     sendText(res, 403, 'Forbidden');
     return;
   }
@@ -366,7 +452,7 @@ function handlePreviewRequest(req, res) {
 
   let realCandidate;
   try {
-    realCandidate = realpathSync(candidate);
+    realCandidate = stripExtendedLocalPrefix(realpathSync(candidate));
   } catch (err) {
     if (err && (err.code === 'ENOENT' || err.code === 'ENOTDIR')) {
       sendText(res, 404, 'Not Found');
@@ -377,6 +463,12 @@ function handlePreviewRequest(req, res) {
   }
 
   if (!isPathWithinRoot(realCandidate, mount.mountRoot) || isForbiddenSystemPath(realCandidate)) {
+    sendText(res, 403, 'Forbidden');
+    return;
+  }
+
+  const realRelSegments = relative(mount.mountRoot, realCandidate).split(sep).filter(Boolean);
+  if (realRelSegments.some(isSensitiveSubresourceSegment)) {
     sendText(res, 403, 'Forbidden');
     return;
   }
@@ -395,33 +487,24 @@ function handlePreviewRequest(req, res) {
   }
 
   const ext = extname(realCandidate).toLowerCase();
-  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const contentType = STATIC_MIME_TYPES[ext] || 'application/octet-stream';
 
-  res.writeHead(200, {
-    'Content-Type': contentType,
-    'Content-Length': stat.size,
-    'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'no-store',
+  streamFileResponse(req, res, realCandidate, {
+    status: 200,
+    headers: {
+      'Content-Type': contentType,
+      'Content-Length': stat.size,
+      'X-Content-Type-Options': 'nosniff',
+      'Referrer-Policy': 'no-referrer',
+      'Cache-Control': 'no-store',
+      ...(contentType === 'image/svg+xml' ? { 'Content-Security-Policy': SVG_CSP_HEADER } : {}),
+    },
+    totalSize: stat.size,
   });
-
-  if (req.method === 'HEAD') {
-    res.end();
-    return;
-  }
-
-  const stream = createReadStream(realCandidate);
-  stream.on('error', () => {
-    if (!res.headersSent) {
-      sendText(res, 500, 'Internal Server Error');
-    } else {
-      res.destroy();
-    }
-  });
-  stream.pipe(res);
 }
 
 /**
- * 按需懒启动 127.0.0.1:0 原生静态 HTTP 服务。
+ * 按需懒启动 127.0.0.1:0 原生静态 HTTP 服务（通过启动代次防止与并发关闭产生孤儿监听端口）。
  * @returns {Promise<number>}
  */
 export async function ensureHtmlServerStarted() {
@@ -432,19 +515,32 @@ export async function ensureHtmlServerStarted() {
     return listeningPromise;
   }
 
+  const myEpoch = serverEpoch;
   listeningPromise = new Promise((resolvePromise, rejectPromise) => {
     const server = createServer(handlePreviewRequest);
     server.once('error', (err) => {
-      listeningPromise = null;
+      if (myEpoch === serverEpoch) {
+        listeningPromise = null;
+      }
       rejectPromise(err);
     });
     server.listen(0, '127.0.0.1', () => {
+      if (myEpoch !== serverEpoch) {
+        server.closeIdleConnections?.();
+        server.close();
+        rejectPromise(new Error('HTML 预览服务在启动期间已关闭'));
+        return;
+      }
+
       const addr = server.address();
       if (!addr || typeof addr === 'string') {
         listeningPromise = null;
+        server.closeIdleConnections?.();
+        server.close();
         rejectPromise(new Error('无法获取 HTML 预览服务监听端口'));
         return;
       }
+
       httpServer = server;
       serverPort = addr.port;
       resolvePromise(serverPort);
@@ -462,16 +558,25 @@ export async function ensureHtmlServerStarted() {
  * @returns {Promise<{ url: string, mountId: string, entryRelPath: string, mountRoot: string }>}
  */
 export async function mountHtmlTarget(resolvedFilePath, allowedWorkspaceRoots = []) {
-  const realFilePath = realpathSync(resolvedFilePath);
+  const realFilePath = stripExtendedLocalPrefix(realpathSync(resolvedFilePath));
+  if (isForbiddenSystemPath(realFilePath)) {
+    throw new HttpError(403, '禁止访问受保护的系统生成日志或消息目录', 'FORBIDDEN_SYSTEM_PATH');
+  }
+
   const ext = extname(realFilePath).toLowerCase();
   if (ext !== '.html' && ext !== '.htm') {
     throw new HttpError(415, '仅支持挂载 .html 或 .htm 文件', 'INVALID_HTML_TARGET');
   }
 
+  const stat = statSync(realFilePath);
+  if (!stat.isFile()) {
+    throw new HttpError(400, '目标路径不是普通文件', 'NOT_A_FILE');
+  }
+
   const normalizedWorkspaceRoots = [];
   for (const root of allowedWorkspaceRoots) {
     try {
-      normalizedWorkspaceRoots.push(realpathSync(root));
+      normalizedWorkspaceRoots.push(stripExtendedLocalPrefix(realpathSync(root)));
     } catch {
       // 忽略不存在的候选工作区路径
     }
@@ -492,18 +597,11 @@ export async function mountHtmlTarget(resolvedFilePath, allowedWorkspaceRoots = 
   const port = await ensureHtmlServerStarted();
   const mountId = randomBytes(24).toString('hex');
 
-  mounts.set(mountId, {
+  setLruEntry(mounts, mountId, {
     mountRoot,
     entryRelPath,
     createdAt: Date.now(),
   });
-
-  // LRU 上限控制，保留最近 32 个活跃挂载
-  while (mounts.size > MAX_ACTIVE_MOUNTS) {
-    const oldestKey = mounts.keys().next().value;
-    if (!oldestKey) break;
-    mounts.delete(oldestKey);
-  }
 
   return {
     url: `http://127.0.0.1:${port}/m/${mountId}/${encodedEntry}`,
@@ -513,23 +611,27 @@ export async function mountHtmlTarget(resolvedFilePath, allowedWorkspaceRoots = 
   };
 }
 
-async function mountRangeTarget(
-  resolvedFilePath,
-  expectedExts,
-  routePrefix,
-  mountMap,
-  invalidCode,
-  invalidMessage,
-) {
-  const realFilePath = realpathSync(resolvedFilePath);
+/**
+ * 将本地媒体/PDF 文件注册到独立端口 Range 流式挂载表。
+ * @param {string} resolvedFilePath
+ * @param {'p' | 'v' | 'a' | 'i'} prefix
+ * @returns {Promise<{ url: string, mountId: string, fileName: string, size: number }>}
+ */
+async function mountRangeTarget(resolvedFilePath, prefix) {
+  const config = RANGE_MOUNT_CONFIGS[prefix];
+  const mountMap = rangeMountStores.get(prefix);
+  if (!config || !mountMap) {
+    throw new HttpError(500, '未知的流式挂载类型', 'UNKNOWN_MOUNT_PREFIX');
+  }
+
+  const realFilePath = stripExtendedLocalPrefix(realpathSync(resolvedFilePath));
   if (isForbiddenSystemPath(realFilePath)) {
     throw new HttpError(403, '禁止访问受保护的系统生成日志或消息目录', 'FORBIDDEN_SYSTEM_PATH');
   }
 
-  const allowedExts = Array.isArray(expectedExts) ? expectedExts : [expectedExts];
   const ext = extname(realFilePath).toLowerCase();
-  if (!allowedExts.includes(ext)) {
-    throw new HttpError(415, invalidMessage, invalidCode);
+  if (!config.allowedExts.includes(ext)) {
+    throw new HttpError(415, config.invalidMessage, config.invalidCode);
   }
 
   const stat = statSync(realFilePath);
@@ -540,9 +642,9 @@ async function mountRangeTarget(
   const port = await ensureHtmlServerStarted();
   const mountId = randomBytes(24).toString('hex');
   const fileName = basename(realFilePath);
-  const contentType = MIME_TYPES[ext] || undefined;
+  const contentType = STATIC_MIME_TYPES[ext] || config.defaultContentType;
 
-  mountMap.set(mountId, {
+  setLruEntry(mountMap, mountId, {
     filePath: realFilePath,
     fileName,
     size: stat.size,
@@ -550,15 +652,8 @@ async function mountRangeTarget(
     createdAt: Date.now(),
   });
 
-  // LRU 上限控制，保留最近 32 个活跃挂载
-  while (mountMap.size > MAX_ACTIVE_MOUNTS) {
-    const oldestKey = mountMap.keys().next().value;
-    if (!oldestKey) break;
-    mountMap.delete(oldestKey);
-  }
-
   return {
-    url: `http://127.0.0.1:${port}/${routePrefix}/${mountId}/${encodeURIComponent(fileName)}`,
+    url: `http://127.0.0.1:${port}/${config.prefix}/${mountId}/${encodeURIComponent(fileName)}`,
     mountId,
     fileName,
     size: stat.size,
@@ -571,14 +666,7 @@ async function mountRangeTarget(
  * @returns {Promise<{ url: string, mountId: string, fileName: string, size: number }>}
  */
 export async function mountPdfTarget(resolvedFilePath) {
-  return mountRangeTarget(
-    resolvedFilePath,
-    '.pdf',
-    'p',
-    pdfMounts,
-    'INVALID_PDF_TARGET',
-    '仅支持挂载 .pdf 文件',
-  );
+  return mountRangeTarget(resolvedFilePath, 'p');
 }
 
 /**
@@ -587,14 +675,7 @@ export async function mountPdfTarget(resolvedFilePath) {
  * @returns {Promise<{ url: string, mountId: string, fileName: string, size: number }>}
  */
 export async function mountVideoTarget(resolvedFilePath) {
-  return mountRangeTarget(
-    resolvedFilePath,
-    ['.mp4', '.webm'],
-    'v',
-    videoMounts,
-    'INVALID_VIDEO_TARGET',
-    '仅支持挂载 .mp4 或 .webm 视频文件',
-  );
+  return mountRangeTarget(resolvedFilePath, 'v');
 }
 
 /**
@@ -603,14 +684,7 @@ export async function mountVideoTarget(resolvedFilePath) {
  * @returns {Promise<{ url: string, mountId: string, fileName: string, size: number }>}
  */
 export async function mountAudioTarget(resolvedFilePath) {
-  return mountRangeTarget(
-    resolvedFilePath,
-    ['.mp3', '.wav', '.m4a', '.ogg', '.flac'],
-    'a',
-    audioMounts,
-    'INVALID_AUDIO_TARGET',
-    '仅支持挂载 .mp3、.wav、.m4a、.ogg 或 .flac 音频文件',
-  );
+  return mountRangeTarget(resolvedFilePath, 'a');
 }
 
 /**
@@ -619,14 +693,7 @@ export async function mountAudioTarget(resolvedFilePath) {
  * @returns {Promise<{ url: string, mountId: string, fileName: string, size: number }>}
  */
 export async function mountImageTarget(resolvedFilePath) {
-  return mountRangeTarget(
-    resolvedFilePath,
-    ['.jpg', '.jpeg', '.png', '.webp', '.gif', '.svg', '.bmp', '.ico', '.avif'],
-    'i',
-    imageMounts,
-    'INVALID_IMAGE_TARGET',
-    '仅支持挂载 .jpg、.jpeg、.png、.webp、.gif、.svg、.bmp、.ico 或 .avif 图片文件',
-  );
+  return mountRangeTarget(resolvedFilePath, 'i');
 }
 
 /**
@@ -642,7 +709,7 @@ export function getActiveMountCount() {
  * @returns {number}
  */
 export function getActivePdfMountCount() {
-  return pdfMounts.size;
+  return rangeMountStores.get('p').size;
 }
 
 /**
@@ -650,7 +717,7 @@ export function getActivePdfMountCount() {
  * @returns {number}
  */
 export function getActiveVideoMountCount() {
-  return videoMounts.size;
+  return rangeMountStores.get('v').size;
 }
 
 /**
@@ -658,7 +725,7 @@ export function getActiveVideoMountCount() {
  * @returns {number}
  */
 export function getActiveAudioMountCount() {
-  return audioMounts.size;
+  return rangeMountStores.get('a').size;
 }
 
 /**
@@ -666,7 +733,7 @@ export function getActiveAudioMountCount() {
  * @returns {number}
  */
 export function getActiveImageMountCount() {
-  return imageMounts.size;
+  return rangeMountStores.get('i').size;
 }
 
 /**
@@ -674,11 +741,11 @@ export function getActiveImageMountCount() {
  * @returns {Promise<void>}
  */
 export async function closeHtmlServer() {
+  serverEpoch += 1;
   mounts.clear();
-  pdfMounts.clear();
-  videoMounts.clear();
-  audioMounts.clear();
-  imageMounts.clear();
+  for (const store of rangeMountStores.values()) {
+    store.clear();
+  }
   listeningPromise = null;
   serverPort = 0;
 
@@ -688,6 +755,7 @@ export async function closeHtmlServer() {
 
   const server = httpServer;
   httpServer = null;
+  server.closeIdleConnections?.();
 
   await new Promise((resolveClose) => {
     server.close(() => resolveClose());
