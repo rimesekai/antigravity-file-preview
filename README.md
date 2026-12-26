@@ -19,7 +19,7 @@
   </p>
 
   <p>
-    <strong>简体中文</strong> | <a href="./README.en.md">English</a> | <a href="./CHANGELOG.md">更新日志</a>
+    <strong>简体中文</strong> | <a href="./README.en.md">English</a> | <a href="./CHANGELOG.md">更新日志</a> | <a href="./PROJECT_HANDOFF.md">架构与维护说明</a>
   </p>
 </div>
 
@@ -99,10 +99,13 @@ npm.cmd install --registry=https://registry.npmmirror.com
 npx.cmd tsc --noEmit
 npm.cmd test
 npm.cmd run build
+npm.cmd run pack:release
 npm.cmd run install:local
 ```
 
-构建产物输出至 `dist/`（`dist/index.html`、`dist/app.js`、`dist/styles.css`、`dist/server.mjs`、`dist/pdf.worker.js`），插件运行时无需携带 `node_modules/`。
+构建产物输出至 `dist/`（`dist/index.html`、`dist/app.js`、`dist/styles.css`、`dist/server.mjs`、`dist/pdf.worker.js`），插件运行时无需携带 `node_modules/`；`pack:release` 会额外生成用于分发与校验的 `dist/file-preview.tar.gz` 及 `.sha256`。
+
+如需了解完整架构设计、安全边界、历史决策与二次开发指引，请参阅 [PROJECT_HANDOFF.md](./PROJECT_HANDOFF.md)。
 
 ## 已知格式与安全说明
 

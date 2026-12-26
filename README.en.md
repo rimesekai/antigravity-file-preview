@@ -19,7 +19,7 @@
   </p>
 
   <p>
-    <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./CHANGELOG.md">Changelog</a>
+    <a href="./README.md">简体中文</a> | <strong>English</strong> | <a href="./CHANGELOG.md">Changelog</a> | <a href="./PROJECT_HANDOFF.md">Architecture &amp; Handoff</a>
   </p>
 </div>
 
@@ -103,10 +103,13 @@ npm.cmd install
 npx.cmd tsc --noEmit
 npm.cmd test
 npm.cmd run build
+npm.cmd run pack:release
 npm.cmd run install:local
 ```
 
-Build outputs are emitted to `dist/` (`dist/index.html`, `dist/app.js`, `dist/styles.css`, `dist/server.mjs`, `dist/pdf.worker.js`), with no `node_modules/` required at runtime.
+Build outputs are emitted to `dist/` (`dist/index.html`, `dist/app.js`, `dist/styles.css`, `dist/server.mjs`, `dist/pdf.worker.js`), with no `node_modules/` required at runtime. `pack:release` additionally produces the self-contained `dist/file-preview.tar.gz` archive and its `.sha256` checksum for distribution.
+
+For full architecture notes, security boundaries, key design decisions, and contributor handoff details, see [PROJECT_HANDOFF.md](./PROJECT_HANDOFF.md).
 
 ## Supported Formats & Security Notes
 

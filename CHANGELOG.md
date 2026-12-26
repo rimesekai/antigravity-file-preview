@@ -1,5 +1,16 @@
 # 更新日志 / Changelog
 
+## v1.0.0 (2026-12-26)
+
+### 正式稳定版里程碑与收尾归档 / Stable Release Milestone & Final Polish
+- **正式发布 `v1.0.0` 稳定版**：在经历 `v0.1.x`–`v0.5.8` 的持续功能演进与全仓安全/性能深度审查后，各项核心预览与交互能力已全面定型并稳定运行：
+  - 统一支持 **8 大类共 25 种本地文件格式**：PPT（`.pptx`）、Word（`.docx`，含自研几何自动分页、中文字符/行距校准、页码域与跨页表头重复）、Excel / CSV（`.xlsx`/`.xls`/`.csv`/`.tsv`，含多 Sheet、公式栏与合并单元格高亮）、PDF（`.pdf`，1GB HTTP Range 流式加载）、视频（`.mp4`/`.webm`，4GB 流式播放）、音频（`.mp3`/`.wav`/`.m4a`/`.ogg`/`.flac`，1GB 流式播放）、图片（9 种主流格式含 SVG 沙箱隔离、无级缩放与 90° 旋转）及 HTML（`.html`/`.htm` 跨源三视图预览）；
+  - 完整配备原地自动刷新、默认划词复制 + 空白处拖拽平移、多工作区根目录均衡扫描、FlClash `prism_ui` 五层光学 Liquid Glass 主题与中英双语界面；
+  - 后端路径安全边界、独立跨源端口、Range 句柄零泄漏与 21 套件 78 项自动化回归测试全部通过。
+- **架构与交接文档完善**：
+  - 新增项目根目录 [PROJECT_HANDOFF.md](./PROJECT_HANDOFF.md)，完整沉淀架构目录、硬性约束、双通道数据流、关键设计与已否决方案及构建/发版规范，并在中英文 `README` 中补充链接与 `pack:release` 打包说明；
+  - 同步对齐 `package.json`、`plugin.json`、`package-lock.json`、构建产物 `dist/`、自包含发行包 `dist/file-preview.tar.gz` 与 Issue 模板版本信息至 `v1.0.0`。
+
 ## v0.5.8 (2026-12-18)
 
 ### 全面审查、稳定性加固与性能优化 / Comprehensive Audit, Stability & Performance

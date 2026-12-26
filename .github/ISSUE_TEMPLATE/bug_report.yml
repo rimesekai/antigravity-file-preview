@@ -24,7 +24,7 @@ body:
     id: version
     attributes:
       label: 插件版本 / Plugin Version
-      placeholder: 例如：v0.5.6
+      placeholder: 例如：v1.0.0
     validations:
       required: true
   - type: dropdown
